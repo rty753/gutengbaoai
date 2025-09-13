@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "古腾堡智能文字替换工具",
+  "version": "2.0.0", 
+  "description": "专为WordPress古腾堡编辑器设计，使用Claude AI智能生成和替换文字内容，提高内容创作效率",
+  "permissions": [
+    "activeTab",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://api.anthropic.com/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": ["*://*/*"],
+      "js": ["js/content.js"],
+      "css": ["css/content.css"],
+      "run_at": "document_end"
+    }
+  ],
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_title": "古腾堡智能文字替换"
+  },
+  "background": {
+    "service_worker": "js/background.js"
+  }
+}

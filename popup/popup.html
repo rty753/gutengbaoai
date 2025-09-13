@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>古腾堡 智能文字替换</title>
+    <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+    <div class="container">
+        <header class="header">
+            <h1>智能文字替换</h1>
+            <div class="status" id="status">检测页面中...</div>
+        </header>
+
+        <div class="content" id="content">
+            <div class="section">
+                <div class="section-header">
+                    <h3>页面扫描</h3>
+                    <div class="button-group">
+                        <button id="scanBtn" class="btn btn-primary">扫描文字</button>
+                        <button id="highlightBtn" class="btn btn-secondary">高亮显示</button>
+                        <button id="removeHighlightBtn" class="btn btn-secondary">取消高亮</button>
+                    </div>
+                </div>
+                <div class="scan-info" id="scanInfo">
+                    点击"扫描文字"开始识别页面中的可编辑文字内容
+                </div>
+            </div>
+
+            <div class="section">
+                <div class="section-header">
+                    <h3>智能内容生成</h3>
+                </div>
+                
+                <div class="form-group">
+                    <label>网站标题</label>
+                    <input type="text" id="siteTitle" class="form-input" placeholder="输入您的网站标题">
+                </div>
+                
+                <div class="form-group">
+                    <label>网站描述</label>
+                    <textarea id="siteDescription" class="form-textarea" placeholder="简述您的网站或业务内容"></textarea>
+                </div>
+                
+                <div class="form-group">
+                    <label>核心关键词</label>
+                    <input type="text" id="keywords" class="form-input" placeholder="输入核心关键词，用逗号分隔">
+                </div>
+                
+                <div class="form-group">
+                    <label>Claude 模型选择</label>
+                    <select id="claudeModel" class="form-input">
+                        <optgroup label="🔥 最新模型 (2025)">
+                            <option value="claude-opus-4-1-20250805">Claude Opus 4.1 (2025年8月最新)</option>
+                            <option value="claude-opus-4-20250514">Claude Opus 4 (2025年5月)</option>
+                            <option value="claude-sonnet-4-20250514">Claude Sonnet 4 (2025年5月)</option>
+                            <option value="claude-3-7-sonnet-20250219">Claude 3.7 Sonnet (2025年2月)</option>
+                        </optgroup>
+                        <optgroup label="📚 经典模型">
+                            <option value="claude-3-5-sonnet-20241022" selected>Claude 3.5 Sonnet (稳定推荐)</option>
+                            <option value="claude-3-5-haiku-20241022">Claude 3.5 Haiku (快速便宜)</option>
+                            <option value="claude-3-opus-20240229">Claude 3 Opus (经典最强)</option>
+                        </optgroup>
+                    </select>
+                    <small class="form-hint">🔝 优先选择最新模型获得最佳效果，如果报错则选择经典模型</small>
+                </div>
+
+                <div class="form-group">
+                    <label>Claude API Key</label>
+                    <div class="api-key-group">
+                        <input type="password" id="apiKey" class="form-input" placeholder="输入您的 Claude API Key">
+                        <button id="testApiBtn" class="btn btn-secondary btn-small">测试</button>
+                    </div>
+                    <small class="form-hint">从 console.anthropic.com 获取API Key，将保存在本地仅用于生成内容</small>
+                </div>
+
+                <div class="action-buttons">
+                    <button id="generateBtn" class="btn btn-success btn-large">🚀 生成内容并替换页面文字</button>
+                </div>
+                
+                <div class="steps-hint">
+                    <small>💡 使用步骤：1️⃣扫描文字 → 2️⃣填写信息 → 3️⃣点击上方按钮替换</small>
+                </div>
+            </div>
+
+            <div class="section">
+                <div class="section-header">
+                    <h3>发现的文字内容</h3>
+                    <button id="refreshTextsBtn" class="btn btn-secondary">刷新列表</button>
+                </div>
+                <div class="texts-list" id="textsList">
+                    <div class="empty-state">暂未扫描到文字内容</div>
+                </div>
+            </div>
+        </div>
+
+        <div class="not-gutenberg" id="notGutenberg" style="display: none;">
+            <div class="warning">
+                <h3>⚠️ 当前页面不是古腾堡编辑页面</h3>
+                <p>此插件专为 WordPress 古腾堡(Gutenberg)块编辑器设计。</p>
+                <p>请前往 WordPress 后台，使用古腾堡编辑器编辑文章或页面后再使用此工具。</p>
+                <p><small>💡 提示：如果您的网站使用其他编辑器（如经典编辑器），请先切换到古腾堡编辑器。</small></p>
+            </div>
+        </div>
+
+        <footer class="footer">
+            <div class="footer-info">
+                <span id="resultInfo"></span>
+            </div>
+        </footer>
+    </div>
+
+    <script src="popup.js"></script>
+</body>
+</html>
