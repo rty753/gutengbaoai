@@ -9,10 +9,11 @@ class PopupManager {
     async init() {
         await this.getCurrentTab();
         this.setupEventListeners();
+        this.setupProgressListener();
         this.checkGutenbergStatus();
-        this.loadSavedRules();
-        this.loadSavedFormData(); // 加载保存的表单数据
-        this.setupAutoSave(); // 设置自动保存
+        await this.loadSavedModels();
+        await this.loadSavedData();
+        this.setupAutoSave();
     }
 
     async getCurrentTab() {
@@ -22,17 +23,27 @@ class PopupManager {
 
     async sendMessageToTab(message) {
         if (!this.currentTab) await this.getCurrentTab();
-        
+
         try {
             const response = await chrome.tabs.sendMessage(this.currentTab.id, message);
             return response;
         } catch (error) {
-            console.error('消息发送失败:', error);
             if (error.message.includes('Could not establish connection')) {
                 return { success: false, error: '请刷新页面后重试，插件连接已断开' };
             }
             return { success: false, error: error.message };
         }
+    }
+
+    setupProgressListener() {
+        chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+            if (request.action === 'progressUpdate') {
+                const generateBtn = document.getElementById('generateBtn');
+                if (generateBtn && generateBtn.disabled) {
+                    generateBtn.textContent = `步骤 ${request.step}/${request.totalSteps}: ${request.message}`;
+                }
+            }
+        });
     }
 
     async checkGutenbergStatus() {
@@ -42,104 +53,233 @@ class PopupManager {
 
         try {
             const response = await this.sendMessageToTab({ action: 'checkGutenberg' });
-            
+
             if (response && response.isGutenberg) {
-                statusEl.textContent = '✅ 古腾堡编辑器已检测到';
-                statusEl.style.background = 'rgba(0, 115, 170, 0.2)';
-                statusEl.style.color = '#0073aa';
-                contentEl.style.display = 'block';
-                notGutenbergEl.style.display = 'none';
+                statusEl.textContent = '古腾堡编辑器已检测到';
+                statusEl.className = 'status status-ok';
             } else {
-                statusEl.textContent = '❌ 未检测到古腾堡编辑器';
-                statusEl.style.background = 'rgba(220, 53, 69, 0.2)';
-                statusEl.style.color = '#dc3545';
+                statusEl.textContent = '未检测到古腾堡编辑器';
+                statusEl.className = 'status status-error';
                 contentEl.style.display = 'none';
                 notGutenbergEl.style.display = 'block';
             }
         } catch (error) {
-            console.error('检测古腾堡状态失败:', error);
-            statusEl.textContent = '⚠️ 检测失败，请刷新页面';
-            statusEl.style.background = 'rgba(255, 193, 7, 0.2)';
-            statusEl.style.color = '#856404';
+            statusEl.textContent = '检测失败，请刷新页面';
+            statusEl.className = 'status status-warn';
             contentEl.style.display = 'none';
             notGutenbergEl.style.display = 'block';
         }
     }
 
     setupEventListeners() {
-        // 扫描按钮
         document.getElementById('scanBtn').addEventListener('click', () => {
             this.scanElements();
         });
 
-        // 高亮按钮
         document.getElementById('highlightBtn').addEventListener('click', () => {
             this.highlightElements();
         });
 
-        // 取消高亮按钮
         document.getElementById('removeHighlightBtn').addEventListener('click', () => {
             this.removeHighlights();
         });
 
-        // 移除手动替换相关功能
-
-        // 刷新文字列表按钮
         document.getElementById('refreshTextsBtn').addEventListener('click', () => {
             this.scanElements();
         });
 
-        // 智能生成按钮
         document.getElementById('generateBtn').addEventListener('click', () => {
             this.generateSmartContent();
         });
 
-        // API测试按钮
         document.getElementById('testApiBtn').addEventListener('click', () => {
             this.testApiKey();
         });
+
+        // 模型选择变更时立即保存
+        document.getElementById('claudeModel').addEventListener('change', () => {
+            const model = document.getElementById('claudeModel').value;
+            if (model) {
+                chrome.storage.local.set({ claudeModel: model });
+            }
+        });
     }
+
+    // ========== 模型管理 ==========
+
+    formatModelDate(dateStr) {
+        try {
+            const date = new Date(dateStr);
+            const year = date.getFullYear();
+            const month = date.getMonth() + 1;
+            return `${year}年${month}月`;
+        } catch {
+            return '';
+        }
+    }
+
+    updateModelDropdown(models, selectedModelId) {
+        const select = document.getElementById('claudeModel');
+        const modelStatus = document.getElementById('modelStatus');
+
+        // 过滤出 claude 聊天模型，排除嵌入/其他类型
+        const chatModels = models.filter(m => m.id && m.id.startsWith('claude-'));
+
+        if (chatModels.length === 0) {
+            select.innerHTML = '<option value="">-- 未找到可用模型 --</option>';
+            select.disabled = true;
+            modelStatus.textContent = '未找到可用模型';
+            modelStatus.className = 'model-status model-status-error';
+            return;
+        }
+
+        // 按创建时间倒序排列（最新的在前）
+        chatModels.sort((a, b) => {
+            const dateA = new Date(a.created_at || 0);
+            const dateB = new Date(b.created_at || 0);
+            return dateB - dateA;
+        });
+
+        // 构建选项
+        select.innerHTML = '';
+        chatModels.forEach(model => {
+            const option = document.createElement('option');
+            option.value = model.id;
+            const dateStr = model.created_at ? ` (${this.formatModelDate(model.created_at)})` : '';
+            option.textContent = (model.display_name || model.id) + dateStr;
+            select.appendChild(option);
+        });
+
+        select.disabled = false;
+
+        // 恢复之前选择的模型
+        if (selectedModelId) {
+            const exists = chatModels.some(m => m.id === selectedModelId);
+            if (exists) {
+                select.value = selectedModelId;
+            }
+        }
+
+        modelStatus.textContent = `已获取 ${chatModels.length} 个可用模型`;
+        modelStatus.className = 'model-status model-status-ok';
+    }
+
+    async loadSavedModels() {
+        try {
+            const result = await chrome.storage.local.get(['savedModels', 'claudeModel']);
+            if (result.savedModels && result.savedModels.length > 0) {
+                this.updateModelDropdown(result.savedModels, result.claudeModel || '');
+            }
+        } catch (error) {
+            // 静默
+        }
+    }
+
+    async fetchAndSaveModels(apiKey) {
+        const response = await chrome.runtime.sendMessage({
+            action: 'listModels',
+            apiKey: apiKey
+        });
+
+        if (response && response.success && response.models) {
+            // 保存模型列表到本地存储
+            await chrome.storage.local.set({ savedModels: response.models });
+
+            // 获取当前选中的模型
+            const currentModel = document.getElementById('claudeModel').value;
+            this.updateModelDropdown(response.models, currentModel);
+
+            return response.models;
+        } else {
+            throw new Error(response?.error || '获取模型列表失败');
+        }
+    }
+
+    // ========== API 测试 ==========
+
+    async testApiKey() {
+        const apiKey = document.getElementById('apiKey').value.trim();
+
+        if (!apiKey) {
+            this.updateResultInfo('请先输入API Key');
+            return;
+        }
+
+        if (apiKey.length < 10) {
+            this.updateResultInfo('API Key过短，请检查是否完整');
+            return;
+        }
+
+        const testBtn = document.getElementById('testApiBtn');
+        const originalText = testBtn.textContent;
+        testBtn.textContent = '连接中...';
+        testBtn.disabled = true;
+
+        try {
+            // 保存 API Key
+            await chrome.storage.local.set({ apiKey: apiKey });
+
+            // 通过获取模型列表来验证 API Key
+            const models = await this.fetchAndSaveModels(apiKey);
+            const chatModels = models.filter(m => m.id && m.id.startsWith('claude-'));
+            this.updateResultInfo(`API Key 验证成功！获取到 ${chatModels.length} 个可用模型`);
+        } catch (error) {
+            this.updateResultInfo(`API Key 测试失败：${error.message}`);
+        } finally {
+            testBtn.textContent = originalText;
+            testBtn.disabled = false;
+        }
+    }
+
+    // ========== 扫描与高亮 ==========
 
     async scanElements() {
         const scanInfo = document.getElementById('scanInfo');
-        const textsList = document.getElementById('textsList');
-        
+
         scanInfo.textContent = '正在扫描页面...';
-        
+
         try {
             const response = await this.sendMessageToTab({ action: 'scanElements' });
-            
+
             if (response && response.success) {
                 this.editableTexts = response.texts;
-                scanInfo.textContent = `✅ 发现 ${response.count} 个可编辑文字元素`;
+                scanInfo.textContent = `发现 ${response.count} 个可编辑文字元素`;
                 this.displayTextsList();
                 this.updateResultInfo(`扫描完成，发现 ${response.count} 个文字元素`);
             } else {
-                scanInfo.textContent = '❌ 扫描失败，请确保页面已加载完成';
+                scanInfo.textContent = '扫描失败，请确保页面已加载完成';
             }
         } catch (error) {
-            scanInfo.textContent = '⚠️ 扫描过程中出现错误';
-            console.error('扫描失败:', error);
+            scanInfo.textContent = '扫描过程中出现错误';
         }
+    }
+
+    escapeHTML(str) {
+        const div = document.createElement('div');
+        div.textContent = str;
+        return div.innerHTML;
     }
 
     displayTextsList() {
         const textsList = document.getElementById('textsList');
-        
+
         if (this.editableTexts.length === 0) {
             textsList.innerHTML = '<div class="empty-state">暂未扫描到古腾堡文字块</div>';
             return;
         }
 
-        const html = this.editableTexts.map((text, index) => `
+        const html = this.editableTexts.map((text, index) => {
+            const safeText = this.escapeHTML(text.text);
+            const safeType = this.escapeHTML(text.blockTypeName || text.blockType);
+            return `
             <div class="text-item">
                 <div class="text-index">${index + 1}</div>
-                <div class="text-content" title="${text.text}">
-                    <span class="block-type">[${text.blockTypeName || text.blockType}]</span>
-                    ${text.text}
+                <div class="text-content" title="${safeText}">
+                    <span class="block-type">[${safeType}]</span>
+                    ${safeText}
                 </div>
-            </div>
-        `).join('');
+            </div>`;
+        }).join('');
 
         textsList.innerHTML = html;
     }
@@ -162,12 +302,7 @@ class PopupManager {
         }
     }
 
-    // 移除所有手动替换相关方法
-
-    async loadSavedRules() {
-        // 这个方法被 loadSavedData 替代
-        await this.loadSavedData();
-    }
+    // ========== 内容生成 ==========
 
     async generateSmartContent() {
         const siteTitle = document.getElementById('siteTitle').value.trim();
@@ -176,28 +311,31 @@ class PopupManager {
         const apiKey = document.getElementById('apiKey').value.trim();
         const claudeModel = document.getElementById('claudeModel').value;
 
-        if (!siteTitle || !siteDescription || !keywords || !apiKey) {
-            this.updateResultInfo('❌ 请填写完整的网站信息和API Key');
+        if (!apiKey) {
+            this.updateResultInfo('请先输入API Key');
             return;
         }
 
-        // 基本验证API Key
-        if (apiKey.length < 10) {
-            this.updateResultInfo('❌ API Key过短，请检查是否完整');
+        if (!claudeModel) {
+            this.updateResultInfo('请先测试API Key并选择一个模型');
+            return;
+        }
+
+        if (!siteTitle || !siteDescription || !keywords) {
+            this.updateResultInfo('请填写完整的网站标题、描述和关键词');
             return;
         }
 
         const generateBtn = document.getElementById('generateBtn');
         const originalText = generateBtn.textContent;
-        generateBtn.textContent = '🔄 正在生成...';
+        generateBtn.textContent = '步骤 1/3: 正在生成初始内容...';
         generateBtn.disabled = true;
 
         try {
-            // 保存数据到本地
-            await chrome.storage.local.set({ 
-                apiKey, 
-                siteTitle, 
-                siteDescription, 
+            await chrome.storage.local.set({
+                apiKey,
+                siteTitle,
+                siteDescription,
                 keywords,
                 claudeModel
             });
@@ -212,137 +350,68 @@ class PopupManager {
             });
 
             if (response && response.success) {
-                this.updateResultInfo(`✅ 智能生成完成！已替换 ${response.replacements} 个文字元素`);
-                // 刷新文字列表
+                this.updateResultInfo(`智能生成完成！已替换 ${response.replacements} 个文字元素`);
                 setTimeout(() => {
                     this.scanElements();
                 }, 1000);
             } else {
-                this.updateResultInfo(`❌ 生成失败：${response?.error || '未知错误'}`);
+                this.updateResultInfo(`生成失败：${response?.error || '未知错误'}`);
             }
         } catch (error) {
-            this.updateResultInfo(`⚠️ 生成过程中出现错误：${error.message}`);
+            this.updateResultInfo(`生成过程中出现错误：${error.message}`);
         } finally {
             generateBtn.textContent = originalText;
             generateBtn.disabled = false;
         }
     }
 
-    async testApiKey() {
-        const apiKey = document.getElementById('apiKey').value.trim();
-        
-        if (!apiKey) {
-            this.updateResultInfo('❌ 请先输入API Key');
-            return;
-        }
-
-        if (apiKey.length < 10) {
-            this.updateResultInfo('❌ API Key过短，请检查是否完整');
-            return;
-        }
-
-        const testBtn = document.getElementById('testApiBtn');
-        const originalText = testBtn.textContent;
-        testBtn.textContent = '测试中...';
-        testBtn.disabled = true;
-
-        try {
-            const response = await chrome.runtime.sendMessage({
-                action: 'callClaudeAPI',
-                apiKey: apiKey,
-                prompt: '请简单回复"API测试成功"'
-            });
-
-            if (response && response.success) {
-                this.updateResultInfo('✅ API Key 测试成功！');
-            } else {
-                this.updateResultInfo(`❌ API Key 测试失败：${response?.error || '未知错误'}`);
-            }
-        } catch (error) {
-            this.updateResultInfo(`⚠️ API测试过程中出现错误：${error.message}`);
-        } finally {
-            testBtn.textContent = originalText;
-            testBtn.disabled = false;
-        }
-    }
+    // ========== 数据持久化 ==========
 
     async loadSavedData() {
         try {
             const result = await chrome.storage.local.get([
                 'apiKey', 'siteTitle', 'siteDescription', 'keywords', 'claudeModel'
             ]);
-            
-            // 加载保存的表单数据
+
             if (result.siteTitle) document.getElementById('siteTitle').value = result.siteTitle;
             if (result.siteDescription) document.getElementById('siteDescription').value = result.siteDescription;
             if (result.keywords) document.getElementById('keywords').value = result.keywords;
             if (result.apiKey) document.getElementById('apiKey').value = result.apiKey;
-            if (result.claudeModel) document.getElementById('claudeModel').value = result.claudeModel;
-        } catch (error) {
-            console.error('加载保存的数据失败:', error);
-        }
-    }
-
-    // 加载保存的表单数据
-    async loadSavedFormData() {
-        try {
-            const result = await chrome.storage.local.get(['formData']);
-            if (result.formData) {
-                // 恢复网站标题
-                if (result.formData.siteTitle) {
-                    document.getElementById('siteTitle').value = result.formData.siteTitle;
+            if (result.claudeModel) {
+                const select = document.getElementById('claudeModel');
+                // 只在下拉列表中确实存在这个值时才设置
+                const optionExists = Array.from(select.options).some(o => o.value === result.claudeModel);
+                if (optionExists) {
+                    select.value = result.claudeModel;
                 }
-                // 恢复业务描述
-                if (result.formData.siteDescription) {
-                    document.getElementById('siteDescription').value = result.formData.siteDescription;
-                }
-                // 恢复关键词
-                if (result.formData.keywords) {
-                    document.getElementById('keywords').value = result.formData.keywords;
-                }
-                console.log('表单数据已恢复');
             }
         } catch (error) {
-            console.error('加载表单数据失败:', error);
+            // 静默
         }
     }
 
-    // 设置自动保存
     setupAutoSave() {
-        // 获取需要保存的输入框
         const siteTitle = document.getElementById('siteTitle');
         const siteDescription = document.getElementById('siteDescription');
         const keywords = document.getElementById('keywords');
-        
-        // 保存表单数据的函数
+
         const saveFormData = () => {
-            const formData = {
+            chrome.storage.local.set({
                 siteTitle: siteTitle.value,
                 siteDescription: siteDescription.value,
                 keywords: keywords.value
-            };
-            
-            chrome.storage.local.set({ formData: formData }, () => {
-                console.log('表单数据已自动保存');
             });
         };
-        
-        // 监听输入事件，自动保存
+
         siteTitle.addEventListener('input', saveFormData);
         siteDescription.addEventListener('input', saveFormData);
         keywords.addEventListener('input', saveFormData);
-        
-        // 监听失焦事件，确保保存
-        siteTitle.addEventListener('blur', saveFormData);
-        siteDescription.addEventListener('blur', saveFormData);
-        keywords.addEventListener('blur', saveFormData);
     }
 
     updateResultInfo(message) {
         const resultInfo = document.getElementById('resultInfo');
         resultInfo.textContent = message;
-        
-        // 8秒后清除消息
+
         setTimeout(() => {
             if (resultInfo.textContent === message) {
                 resultInfo.textContent = '';
@@ -351,7 +420,6 @@ class PopupManager {
     }
 }
 
-// 初始化弹窗管理器
 document.addEventListener('DOMContentLoaded', () => {
     new PopupManager();
 });

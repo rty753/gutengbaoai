@@ -1,126 +1,91 @@
-# Elementor 文字批量替换工具
+# Gutenberg AI Text Replacer - WordPress SEO Content Generator
 
-一个专门用于 WordPress Elementor 编辑器的浏览器插件，可以自动识别页面中的所有可编辑文字内容，并支持批量快速替换，大幅提高建站效率。
+> Chrome Extension | WordPress Gutenberg Editor | Claude AI Powered | SEO Content Automation
 
-## 功能特点
+A Chrome extension that uses **Claude AI** to intelligently generate and batch-replace text content in the **WordPress Gutenberg block editor**, boosting content creation efficiency and SEO performance.
 
-- ✅ **自动识别**：智能识别 Elementor 页面中所有可编辑的文字内容
-- ✅ **批量替换**：支持一键批量替换多个文字内容
-- ✅ **高亮显示**：可视化显示所有可编辑的文字元素
-- ✅ **快速模板**：内置常用的文字替换模板
-- ✅ **实时预览**：替换前可预览效果
-- ✅ **规则保存**：自动保存替换规则，下次使用更便捷
+## Features
 
-## 支持的元素类型
+- **Auto-detect Gutenberg Editor** - Automatically identifies WordPress Gutenberg block editor pages (supports WP API, DOM, URL pattern, and Spectra plugin detection)
+- **Smart Page Scanning** - One-click scan of all editable text blocks (headings, paragraphs, lists, buttons, etc.)
+- **AI Content Generation** - 3-step content generation powered by Claude AI:
+  1. Initial content generation based on site info and keywords
+  2. SEO optimization pass (keyword density, readability)
+  3. Mechanical combination fix (natural language polish)
+- **Dynamic Model Selection** - Automatically fetches available Claude models via API, always stay up-to-date
+- **Visual Highlighting** - Highlight editable text elements on the page for easy identification
+- **Data Persistence** - Auto-save API key, site info, and model selection across sessions
+- **Dual Update Path** - Updates content via WordPress Block API first, falls back to DOM manipulation
 
-- 标题文字（H1-H6）
-- 段落文字
-- 按钮文字
-- 图标列表文字
-- 图片框标题和描述
-- 所有 Elementor 可编辑文字元素
+## Installation
 
-## 安装方法
+1. Download or clone this repository
+2. Open Chrome and navigate to `chrome://extensions/`
+3. Enable **Developer mode** (toggle in top-right corner)
+4. Click **Load unpacked** and select the project folder
+5. Pin the extension in the toolbar for quick access
 
-### 方法一：开发者模式安装（推荐）
+## Usage
 
-1. 下载本项目所有文件到本地文件夹
-2. 打开 Chrome 浏览器，进入扩展程序管理页面：
-   - 地址栏输入：`chrome://extensions/`
-   - 或点击右上角菜单 → 更多工具 → 扩展程序
-3. 开启右上角的"开发者模式"
-4. 点击"加载已解压的扩展程序"
-5. 选择本插件的文件夹（elementor-text-replacer）
-6. 插件安装成功！
+1. Open a WordPress post/page in the **Gutenberg editor**
+2. Click the extension icon in Chrome toolbar
+3. Click **Scan Text** to detect all editable text blocks
+4. Enter your **Claude API Key** and click **Test Connection** to fetch available models
+5. Select a Claude model from the dropdown
+6. Fill in your **Site Title**, **Description**, and **Keywords**
+7. Click **Generate Content and Replace** to start AI-powered content generation
 
-### 方法二：打包安装
+## Supported Block Types
 
-1. 在开发者模式下，点击"打包扩展程序"
-2. 选择本插件文件夹，生成 .crx 文件
-3. 将 .crx 文件拖拽到扩展程序页面完成安装
+| Block Type | Support |
+|---|---|
+| Heading (`core/heading`) | Yes |
+| Paragraph (`core/paragraph`) | Yes |
+| List (`core/list`) | Yes |
+| Button (`core/button`) | Yes |
+| Quote (`core/quote`) | Yes |
+| Column (`core/column`) | Yes |
+| Group (`core/group`) | Yes |
+| Spectra (UAG) blocks | Yes |
 
-## 使用方法
+## Tech Stack
 
-### 第一步：进入 Elementor 编辑器
-1. 登录 WordPress 后台
-2. 编辑任意页面或文章
-3. 点击"使用 Elementor 编辑"
+- **Chrome Extension** - Manifest V3
+- **AI Engine** - Anthropic Claude API (`/v1/messages`, `/v1/models`)
+- **Target Platform** - WordPress Gutenberg (Block Editor)
+- **Language** - Vanilla JavaScript (no frameworks)
 
-### 第二步：启动插件
-1. 在 Elementor 编辑器页面，点击浏览器工具栏中的插件图标
-2. 或者点击页面右上角的"文字替换"浮动按钮
+## Project Structure
 
-### 第三步：扫描文字内容
-1. 点击"扫描文字"按钮
-2. 插件会自动识别页面中所有可编辑的文字
-3. 可点击"高亮显示"查看所有识别到的文字元素
+```
+gutenberg-ai-text-replacer/
+├── manifest.json          # Chrome extension manifest (MV3)
+├── popup/
+│   ├── popup.html         # Extension popup UI
+│   ├── popup.js           # Popup logic & model management
+│   └── popup.css          # Popup styles
+├── js/
+│   ├── background.js      # Service worker (API proxy, retry logic)
+│   └── content.js         # Content script (page scanning, block editing)
+├── css/
+│   └── content.css        # Content script styles (highlights, badges)
+└── icons/
+```
 
-### 第四步：设置替换规则
-1. 点击"+ 添加规则"添加替换规则
-2. 填写"要替换的文字"和"新文字"
-3. 可添加多个替换规则
-4. 也可以使用预设的快速模板
+## Requirements
 
-### 第五步：执行替换
-1. 点击"预览效果"查看将要替换的内容
-2. 确认无误后点击"执行替换"
-3. 插件会自动替换所有匹配的文字内容
+- Google Chrome (or Chromium-based browser)
+- WordPress site with Gutenberg editor enabled
+- Anthropic Claude API key ([Get one here](https://console.anthropic.com/))
 
-## 使用技巧
+## Keywords
 
-1. **批量操作**：可以一次设置多个替换规则，实现批量修改
-2. **模板功能**：使用内置模板快速设置常用的替换规则
-3. **高亮预览**：替换前先高亮显示，确认要修改的内容
-4. **规则保存**：设置的替换规则会自动保存，下次打开自动加载
-5. **实时扫描**：在 Elementor 中修改元素后，可重新扫描更新列表
+`wordpress` `gutenberg` `chrome-extension` `claude-ai` `seo` `content-generator` `ai-writing` `text-replacer` `wordpress-plugin` `anthropic` `block-editor` `seo-optimization` `content-automation` `ai-content` `wordpress-seo`
 
-## 注意事项
+## License
 
-1. 本插件仅在 WordPress Elementor 编辑器页面中有效
-2. 建议在替换前先备份页面内容
-3. 替换是即时生效的，如需撤销请使用 Elementor 的撤销功能
-4. 某些动态内容或特殊元素可能无法识别
+MIT License
 
-## 故障排除
+---
 
-### 插件无法识别文字内容
-- 确保页面已完全加载
-- 尝试刷新页面后重新扫描
-- 检查是否在 Elementor 编辑器页面
-
-### 替换没有生效
-- 检查替换规则中的文字是否完全匹配
-- 确认目标文字确实存在于页面中
-- 某些元素可能需要手动刷新才能看到效果
-
-### 页面显示异常
-- 检查浏览器控制台是否有错误信息
-- 尝试禁用其他浏览器插件
-- 刷新页面重新加载
-
-## 技术支持
-
-如果在使用过程中遇到问题，请：
-1. 检查浏览器控制台的错误信息
-2. 确保 Chrome 浏览器版本为最新
-3. 尝试在其他 Elementor 页面测试
-
-## 更新日志
-
-### v1.0.0
-- 初始版本发布
-- 支持基本的文字识别和替换功能
-- 提供高亮显示和批量操作
-- 内置常用模板和规则保存功能
-
-## 开发说明
-
-本插件使用 Manifest V3 标准开发，主要文件：
-- `manifest.json`：插件配置文件
-- `js/content.js`：内容脚本，负责页面文字识别和替换
-- `popup/`：插件弹窗界面
-- `css/content.css`：页面样式文件
-
-## 许可证
-
-本项目仅供学习和个人使用，请勿用于商业用途。
+**Star this repo if you find it useful!**

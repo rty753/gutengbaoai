@@ -1,72 +1,53 @@
-/* Elementor 文字替换工具样式 */
+/* 古腾堡文字替换工具样式 */
 
-.elementor-text-replacer-highlight {
-    outline: 2px solid #e74c3c !important;
+.gutenberg-text-replacer-highlight {
+    outline: 2px solid #0073aa !important;
     outline-offset: 2px !important;
-    background-color: rgba(231, 76, 60, 0.1) !important;
+    background-color: rgba(0, 115, 170, 0.1) !important;
     position: relative !important;
     transition: all 0.3s ease !important;
 }
 
-.elementor-text-replacer-highlight:hover {
-    outline-color: #c0392b !important;
-    background-color: rgba(231, 76, 60, 0.2) !important;
+.gutenberg-text-replacer-highlight:hover {
+    outline-color: #005177 !important;
+    background-color: rgba(0, 115, 170, 0.2) !important;
 }
 
-.elementor-text-replaced {
+.gutenberg-text-replaced {
     background-color: rgba(46, 204, 113, 0.3) !important;
     transition: background-color 0.5s ease !important;
 }
 
-.elementor-text-replacer-badge {
+.gutenberg-text-replacer-badge {
     position: absolute;
     top: -10px;
     left: -10px;
-    background: #e74c3c;
+    background: #0073aa;
     color: white;
     border-radius: 50%;
-    width: 20px;
-    height: 20px;
+    width: 24px;
+    height: 24px;
     font-size: 12px;
     display: flex;
     align-items: center;
     justify-content: center;
     z-index: 99999;
-    font-family: Arial, sans-serif;
-    font-weight: bold;
-    box-shadow: 0 2px 5px rgba(0,0,0,0.3);
-}
-
-#elementor-text-replacer-btn {
-    user-select: none;
-    -webkit-user-select: none;
-    -moz-user-select: none;
-    -ms-user-select: none;
-}
-
-#elementor-text-replacer-btn:hover {
-    background: #2980b9 !important;
-    transform: scale(1.05) !important;
+    font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+    font-weight: 600;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.3);
 }
 
 /* 确保在所有主题下都能正确显示 */
-.elementor-text-replacer-highlight,
-.elementor-text-replacer-highlight * {
+.gutenberg-text-replacer-highlight,
+.gutenberg-text-replacer-highlight * {
     box-sizing: border-box !important;
 }
 
 /* 响应式支持 */
 @media (max-width: 768px) {
-    #elementor-text-replacer-btn {
-        top: 10px !important;
-        right: 10px !important;
-        padding: 8px 12px !important;
-        font-size: 12px !important;
-    }
-    
-    .elementor-text-replacer-badge {
-        width: 18px !important;
-        height: 18px !important;
+    .gutenberg-text-replacer-badge {
+        width: 20px !important;
+        height: 20px !important;
         font-size: 10px !important;
         top: -8px !important;
         left: -8px !important;

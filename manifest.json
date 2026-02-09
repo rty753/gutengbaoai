@@ -12,7 +12,7 @@
   ],
   "content_scripts": [
     {
-      "matches": ["*://*/*"],
+      "matches": ["*://*/wp-admin/*"],
       "js": ["js/content.js"],
       "css": ["css/content.css"],
       "run_at": "document_end"
