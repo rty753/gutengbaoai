@@ -55,10 +55,15 @@ class PopupManager {
             const response = await this.sendMessageToTab({ action: 'checkGutenberg' });
 
             if (response && response.isGutenberg) {
-                statusEl.textContent = '古腾堡编辑器已检测到';
+                const editorNames = {
+                    gutenberg: '古腾堡编辑器',
+                    elementor: 'Elementor 编辑器'
+                };
+                const editorName = editorNames[response.editorType] || '编辑器';
+                statusEl.textContent = `已检测到 ${editorName}`;
                 statusEl.className = 'status status-ok';
             } else {
-                statusEl.textContent = '未检测到古腾堡编辑器';
+                statusEl.textContent = '未检测到受支持的编辑器';
                 statusEl.className = 'status status-error';
                 contentEl.style.display = 'none';
                 notGutenbergEl.style.display = 'block';
@@ -350,7 +355,10 @@ class PopupManager {
             });
 
             if (response && response.success) {
-                this.updateResultInfo(`智能生成完成！已替换 ${response.replacements} 个文字元素`);
+                const total = response.total || response.replacements;
+                const suffix = response.replacements < total ?
+                    `（${total - response.replacements} 个未替换，可再次生成重试）` : '';
+                this.updateResultInfo(`智能生成完成！已替换 ${response.replacements}/${total} 个文字元素${suffix}`);
                 setTimeout(() => {
                     this.scanElements();
                 }, 1000);

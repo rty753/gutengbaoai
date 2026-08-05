@@ -130,7 +130,7 @@ async function callClaudeAPI(apiKey, prompt, model, retryCount = 0) {
 
         const requestBody = {
             model: model,
-            max_tokens: 3000,
+            max_tokens: 4096,
             messages: [{
                 role: 'user',
                 content: prompt
@@ -185,14 +185,37 @@ async function callClaudeAPI(apiKey, prompt, model, retryCount = 0) {
 
         const data = await response.json();
 
-        if (data.content && data.content[0] && data.content[0].text) {
+        // 拼接所有文本块（兼容返回中带 thinking 等非文本块的模型）
+        const textParts = Array.isArray(data.content) ?
+            data.content
+                .filter(block => block && block.type === 'text' && typeof block.text === 'string')
+                .map(block => block.text) :
+            [];
+
+        if (textParts.length > 0) {
             return {
                 success: true,
-                content: data.content[0].text
+                content: textParts.join('\n')
             };
-        } else {
-            throw new Error('API返回数据格式错误');
         }
+
+        // 没有文本内容时，把真实原因透出来方便排查
+        console.warn('Claude API 返回中没有文本内容:', data);
+
+        if (data.stop_reason === 'refusal') {
+            throw new Error('模型拒绝生成该内容，请调整网站描述或关键词的表述后重试');
+        }
+        if (data.stop_reason === 'max_tokens') {
+            throw new Error('输出在生成文本前就达到长度上限，请换用更新的模型重试');
+        }
+        if (data.type === 'error' && data.error) {
+            throw new Error(`API返回错误: ${data.error.message || JSON.stringify(data.error)}`);
+        }
+
+        const detail = data.stop_reason ?
+            `stop_reason=${data.stop_reason}` :
+            JSON.stringify(data).slice(0, 200);
+        throw new Error(`API返回中没有文本内容 (${detail})`);
     } catch (error) {
         if (error.name === 'AbortError') {
             if (retryCount < MAX_RETRIES) {

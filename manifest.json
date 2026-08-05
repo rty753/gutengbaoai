@@ -1,8 +1,9 @@
 {
   "manifest_version": 3,
-  "name": "古腾堡智能文字替换工具",
-  "version": "2.0.0", 
-  "description": "专为WordPress古腾堡编辑器设计，使用Claude AI智能生成和替换文字内容，提高内容创作效率",
+  "name": "WordPress智能文字替换工具",
+  "version": "2.1.0",
+  "description": "支持WordPress古腾堡(Gutenberg)与Elementor编辑器，使用Claude AI智能生成和替换文字内容，提高内容创作效率",
+  "minimum_chrome_version": "111",
   "permissions": [
     "activeTab",
     "storage"
@@ -16,6 +17,12 @@
       "js": ["js/content.js"],
       "css": ["css/content.css"],
       "run_at": "document_end"
+    },
+    {
+      "matches": ["*://*/wp-admin/*"],
+      "js": ["js/elementor-main.js"],
+      "run_at": "document_end",
+      "world": "MAIN"
     }
   ],
   "action": {

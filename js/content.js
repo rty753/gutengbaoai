@@ -1,23 +1,37 @@
 class GutenbergTextReplacer {
     constructor() {
         this.isGutenbergPage = false;
+        this.editorType = null; // 'gutenberg' | 'elementor' | null
         this.textBlocks = [];
         this.replacementRules = [];
         this.init();
     }
 
     init() {
-        this.detectGutenbergEditor();
+        this.detectEditor();
 
-        // 延迟再次检测（给Spectra等插件更多加载时间）
-        setTimeout(() => {
-            this.detectGutenbergEditor();
-        }, 2000);
+        // 延迟再次检测（给Spectra/Elementor等更多加载时间）
+        setTimeout(() => this.detectEditor(), 2000);
+        setTimeout(() => this.detectEditor(), 5000);
 
         this.setupMessageListener();
     }
 
-    detectGutenbergEditor() {
+    detectEditor() {
+        // Elementor 编辑器优先检测（其 URL 同样是 post.php，必须先于古腾堡判断）
+        const isElementor = !!(
+            window.location.href.includes('action=elementor') ||
+            document.getElementById('elementor-editor-wrapper') ||
+            document.getElementById('elementor-preview-iframe') ||
+            (document.body && document.body.classList.contains('elementor-editor-active'))
+        );
+
+        if (isElementor) {
+            this.editorType = 'elementor';
+            this.isGutenbergPage = true; // 兼容旧字段：表示"检测到受支持的编辑器"
+            return this.editorType;
+        }
+
         const isGutenberg = !!(
             (window.wp && window.wp.data && window.wp.data.select) ||
             document.querySelector('.block-editor') ||
@@ -32,12 +46,22 @@ class GutenbergTextReplacer {
             !document.querySelector('#postdivrich')
         );
 
+        this.editorType = isGutenberg ? 'gutenberg' : null;
         this.isGutenbergPage = isGutenberg;
-        return isGutenberg;
+        return this.editorType;
     }
 
-    scanForGutenbergBlocks() {
+    async scanForBlocks() {
         this.textBlocks = [];
+
+        if (!this.editorType) {
+            this.detectEditor();
+        }
+
+        if (this.editorType === 'elementor') {
+            await this.scanElementorBlocks();
+            return this.textBlocks;
+        }
 
         if (!this.isGutenbergPage) {
             return this.textBlocks;
@@ -57,6 +81,129 @@ class GutenbergTextReplacer {
 
         return this.textBlocks;
     }
+
+    // ========== Elementor 支持 ==========
+
+    // 与 MAIN world 桥接脚本 (js/elementor-main.js) 通信
+    callElementorBridge(action, payload, timeoutMs = 8000) {
+        return new Promise((resolve) => {
+            const requestId = 'gtr-' + Date.now() + '-' + Math.random().toString(36).slice(2);
+
+            const timer = setTimeout(() => {
+                window.removeEventListener('GTR_BRIDGE_RESPONSE', onResponse);
+                resolve(null);
+            }, timeoutMs);
+
+            const onResponse = (event) => {
+                let data;
+                try {
+                    data = JSON.parse(event.detail);
+                } catch (e) {
+                    return;
+                }
+                if (!data || data.id !== requestId) return;
+                clearTimeout(timer);
+                window.removeEventListener('GTR_BRIDGE_RESPONSE', onResponse);
+                resolve(data.result);
+            };
+
+            window.addEventListener('GTR_BRIDGE_RESPONSE', onResponse);
+            window.dispatchEvent(new CustomEvent('GTR_BRIDGE_REQUEST', {
+                detail: JSON.stringify({ id: requestId, action: action, payload: payload || {} })
+            }));
+        });
+    }
+
+    async scanElementorBlocks() {
+        const result = await this.callElementorBridge('scan');
+
+        if (result && result.success && Array.isArray(result.items)) {
+            result.items.forEach(item => {
+                const repeaterSuffix = item.repeater ? `::${item.repeater.key}::${item.repeater.index}` : '';
+                this.textBlocks.push({
+                    name: 'elementor/' + item.widgetType,
+                    clientId: `${item.elementId}::${item.settingKey}${repeaterSuffix}`,
+                    attributes: { content: item.text },
+                    isElementorBlock: true,
+                    elementorMeta: {
+                        elementId: item.elementId,
+                        settingKey: item.settingKey,
+                        repeater: item.repeater || null
+                    }
+                });
+            });
+            return;
+        }
+
+        // 桥接不可用（旧版 Chrome / Elementor 未加载）时回退到预览 iframe 的 DOM 扫描
+        console.warn('Elementor 桥接扫描失败，回退到 DOM 扫描:', result && result.error);
+        this.scanElementorDOM();
+    }
+
+    scanElementorDOM() {
+        const doc = this.getElementorPreviewDocument();
+        if (!doc) return;
+
+        const selector = [
+            '.elementor-widget-heading .elementor-heading-title',
+            '.elementor-widget-text-editor .elementor-widget-container',
+            '.elementor-widget-button .elementor-button-text',
+            '.elementor-widget-icon-box .elementor-icon-box-title',
+            '.elementor-widget-icon-box .elementor-icon-box-description',
+            '.elementor-widget-image-box .elementor-image-box-title',
+            '.elementor-widget-image-box .elementor-image-box-description',
+            '.elementor-widget-icon-list .elementor-icon-list-text',
+            '.elementor-widget-testimonial .elementor-testimonial-content',
+            '.elementor-widget-blockquote .elementor-blockquote__content'
+        ].join(', ');
+
+        doc.querySelectorAll(selector).forEach(element => {
+            const text = element.textContent.trim();
+            if (text.length > 2 && text.length < 500) {
+                const widgetEl = element.closest('[data-widget_type]') || element.closest('[data-id]');
+                const widgetType = widgetEl ?
+                    (widgetEl.getAttribute('data-widget_type') || 'unknown').split('.')[0] : 'unknown';
+
+                this.textBlocks.push({
+                    name: 'elementor/' + widgetType,
+                    clientId: 'elementor-dom-' + Math.random().toString(36).slice(2),
+                    attributes: { content: text },
+                    element: element,
+                    isDOMBlock: true,
+                    isElementorBlock: true,
+                    elementorMeta: widgetEl ? { elementId: widgetEl.getAttribute('data-id') } : null
+                });
+            }
+        });
+    }
+
+    getElementorPreviewDocument() {
+        const iframe = document.getElementById('elementor-preview-iframe');
+        if (!iframe) return null;
+        try {
+            return iframe.contentDocument || (iframe.contentWindow && iframe.contentWindow.document) || null;
+        } catch (error) {
+            // 跨域 iframe 无法访问
+            return null;
+        }
+    }
+
+    async updateElementorBlock(block, newText) {
+        if (!block.elementorMeta || !block.elementorMeta.settingKey) return false;
+
+        const result = await this.callElementorBridge('update', {
+            meta: block.elementorMeta,
+            value: newText
+        });
+
+        if (!result || !result.success) {
+            console.warn('Elementor 更新失败:', result && result.error);
+            return false;
+        }
+        return true;
+    }
+
+    // ========== 古腾堡支持 ==========
 
     extractTextBlocks(blocks) {
         const textBlocks = [];
@@ -255,8 +402,14 @@ class GutenbergTextReplacer {
         });
     }
 
-    highlightGutenbergBlocks() {
-        this.scanForGutenbergBlocks();
+    async highlightBlocks() {
+        await this.scanForBlocks();
+
+        if (this.editorType === 'elementor') {
+            this.highlightElementorBlocks();
+            return;
+        }
+
         this.textBlocks.forEach((block, index) => {
             let targetElement;
 
@@ -294,25 +447,102 @@ class GutenbergTextReplacer {
         });
     }
 
-    removeHighlights() {
-        document.querySelectorAll('.gutenberg-text-replacer-highlight').forEach(element => {
-            element.classList.remove('gutenberg-text-replacer-highlight');
-            element.removeAttribute('data-replacer-index');
-        });
-        document.querySelectorAll('.gutenberg-text-replacer-badge').forEach(badge => {
-            badge.remove();
+    highlightElementorBlocks() {
+        const doc = this.getElementorPreviewDocument();
+        if (!doc) return;
+
+        this.ensureElementorHighlightStyles(doc);
+
+        const badgedElements = new Set();
+        this.textBlocks.forEach((block, index) => {
+            let targetElement = null;
+
+            if (block.element) {
+                targetElement = block.element;
+            } else if (block.elementorMeta && block.elementorMeta.elementId) {
+                targetElement = doc.querySelector(`[data-id="${block.elementorMeta.elementId}"]`);
+            }
+
+            if (!targetElement) return;
+
+            targetElement.classList.add('gutenberg-text-replacer-highlight');
+            targetElement.setAttribute('data-replacer-index', index);
+
+            // 一个 widget 可能包含多个文字设置项，元素只加一个角标
+            if (badgedElements.has(targetElement)) return;
+            badgedElements.add(targetElement);
+
+            const badge = doc.createElement('div');
+            badge.className = 'gutenberg-text-replacer-badge';
+            badge.textContent = index + 1;
+
+            const rect = targetElement.getBoundingClientRect();
+            const win = doc.defaultView;
+            badge.style.position = 'absolute';
+            badge.style.top = (rect.top + win.scrollY - 10) + 'px';
+            badge.style.left = (rect.left + win.scrollX - 10) + 'px';
+
+            doc.body.appendChild(badge);
         });
     }
 
-    replaceText(rules) {
-        if (!Array.isArray(rules)) return;
+    // content.css 不会注入到预览 iframe，高亮样式需手动注入
+    ensureElementorHighlightStyles(doc) {
+        if (doc.getElementById('gutenberg-text-replacer-styles')) return;
+
+        const style = doc.createElement('style');
+        style.id = 'gutenberg-text-replacer-styles';
+        style.textContent = `
+            .gutenberg-text-replacer-highlight {
+                outline: 2px solid #0073aa !important;
+                outline-offset: 2px !important;
+                background-color: rgba(0, 115, 170, 0.1) !important;
+            }
+            .gutenberg-text-replacer-badge {
+                position: absolute;
+                background: #0073aa;
+                color: #fff;
+                border-radius: 50%;
+                width: 24px;
+                height: 24px;
+                font-size: 12px;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                z-index: 99999;
+                font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+                font-weight: 600;
+                box-shadow: 0 2px 8px rgba(0,0,0,0.3);
+            }
+        `;
+        (doc.head || doc.documentElement).appendChild(style);
+    }
+
+    removeHighlights() {
+        const docs = [document];
+        const previewDoc = this.getElementorPreviewDocument();
+        if (previewDoc) docs.push(previewDoc);
+
+        docs.forEach(doc => {
+            doc.querySelectorAll('.gutenberg-text-replacer-highlight').forEach(element => {
+                element.classList.remove('gutenberg-text-replacer-highlight');
+                element.removeAttribute('data-replacer-index');
+            });
+            doc.querySelectorAll('.gutenberg-text-replacer-badge').forEach(badge => {
+                badge.remove();
+            });
+        });
+    }
+
+    async replaceText(rules) {
+        if (!Array.isArray(rules)) return 0;
 
         this.replacementRules = rules;
         let totalReplacements = 0;
 
-        this.scanForGutenbergBlocks();
+        await this.scanForBlocks();
 
-        this.textBlocks.forEach(block => {
+        for (const block of this.textBlocks) {
             let currentText = this.getBlockTextContent(block);
             let hasChanges = false;
 
@@ -328,17 +558,19 @@ class GutenbergTextReplacer {
             });
 
             if (hasChanges) {
-                this.updateBlockContent(block, currentText);
+                await this.updateBlockContent(block, currentText);
             }
-        });
+        }
 
         return totalReplacements;
     }
 
-    updateBlockContent(block, newText) {
+    async updateBlockContent(block, newText) {
         try {
             if (block.isDOMBlock) {
                 return this.updateDOMBlock(block, newText);
+            } else if (block.isElementorBlock) {
+                return await this.updateElementorBlock(block, newText);
             } else {
                 return this.updateGutenbergBlock(block, newText);
             }
@@ -424,7 +656,7 @@ class GutenbergTextReplacer {
     }
 
     async smartReplace(siteTitle, siteDescription, keywords, apiKey, claudeModel) {
-        this.scanForGutenbergBlocks();
+        await this.scanForBlocks();
 
         if (this.textBlocks.length === 0) {
             return { success: false, error: '未找到可编辑的文字块' };
@@ -441,16 +673,19 @@ class GutenbergTextReplacer {
             );
 
             let totalReplacements = 0;
-            replacements.forEach((newText, index) => {
+            for (let index = 0; index < replacements.length; index++) {
+                const newText = replacements[index];
                 if (newText && this.textBlocks[index]) {
-                    const success = this.updateBlockContent(this.textBlocks[index], newText);
+                    const success = await this.updateBlockContent(this.textBlocks[index], newText);
                     if (success) totalReplacements++;
                 }
-            });
+            }
 
-            this.triggerGutenbergSaveState();
+            if (this.editorType === 'gutenberg') {
+                this.triggerGutenbergSaveState();
+            }
 
-            return { success: true, replacements: totalReplacements };
+            return { success: true, replacements: totalReplacements, total: this.textBlocks.length };
         } catch (error) {
             return { success: false, error: error.message };
         }
@@ -476,91 +711,85 @@ class GutenbergTextReplacer {
 
     // --- 内容生成辅助函数（从 generateContent 拆分出） ---
 
-    buildInitialPrompt(blocks, siteTitle, siteDescription, keywordArray, targetTotal, keywordDensity) {
-        return `你是一个专业的SEO内容创作专家。请为以下WordPress网站生成优质的文字内容。
+    // 按块类型给出长度约束，防止按钮/计数器标题被写成长文
+    getBlockLengthRule(block) {
+        const name = block.name || '';
+        const typeName = this.getBlockTypeDisplayName(name);
+
+        if (/button|按钮/i.test(name) || /按钮/.test(typeName) ||
+            (block.elementorMeta && /button/i.test(block.elementorMeta.settingKey || ''))) {
+            return '按钮文字，2-8个字，简短有行动力';
+        }
+        if (/counter|计数器/i.test(name)) {
+            return '计数器标签，最多10个字';
+        }
+        if (block.elementorMeta && /(prefix|suffix)$/i.test(block.elementorMeta.settingKey || '')) {
+            return '前缀/后缀，保持与原文相近的长度';
+        }
+        if (/heading|标题/i.test(name) || /标题/.test(typeName) ||
+            (block.elementorMeta && /(title|heading)/i.test(block.elementorMeta.settingKey || ''))) {
+            return '标题，10-30个字，自然融入关键词';
+        }
+        if (/text-editor|paragraph|editor|description/i.test(name) ||
+            (block.elementorMeta && /(editor|description|content)/i.test(block.elementorMeta.settingKey || ''))) {
+            return '正文段落，100-200个字，信息详实';
+        }
+        return '与原文长度相近';
+    }
+
+    buildInitialPrompt(blocks, siteTitle, siteDescription, keywordArray, chunkTarget, strict) {
+        const strictWarning = strict ?
+            `\n⚠️ 上次输出的块数量不正确。这次必须严格输出 ${blocks.length} 个内容块，用 ||| 分隔，一个都不能多、不能少、不能合并。\n` : '';
+
+        return `你是一个专业的SEO内容创作专家。请为WordPress网站重写以下 ${blocks.length} 个页面文字块。
 
 网站信息：
 - 网站标题：${siteTitle}
 - 业务描述：${siteDescription}
 - 核心关键词：${keywordArray.join(', ')}
-
-🎯 SEO目标：确保页面总字数至少${targetTotal}字，提升搜索引擎排名
-
-需要替换的页面块：
+${strictWarning}
+原文字块（仅用于理解每个位置的用途，禁止照抄进输出）：
 ${blocks.map((block, i) => {
     const content = this.getBlockTextContent(block);
     const blockTypeName = this.getBlockTypeDisplayName(block.name);
-    return `${i + 1}. [${blockTypeName}] ${content}`;
+    const lengthRule = this.getBlockLengthRule(block);
+    return `${i + 1}. [${blockTypeName} | ${lengthRule}] ${content}`;
 }).join('\n')}
 
-内容创作要求：
-1. **SEO优化**：页面总字数达到${targetTotal}字以上，提升搜索排名效果
-2. **关键词布局**：自然分布关键词"${keywordArray.join('", "')}"，约${keywordDensity}次使用，密度2%
-3. **内容质量**：
-   - 标题(H1-H6)内容丰富有价值，不限制长度，越详细越好
-   - 段落内容详实，提供有价值信息
-   - 保持专业性和可读性
-4. **用户体验**：内容自然流畅，有吸引力，提升转化率
-5. **格式保持**：保持原有HTML格式和标签
+硬性规则（必须全部遵守）：
+1. **完全覆盖**：你输出的内容将直接替换原文。禁止保留原文、禁止翻译原文、禁止"原文+新内容"拼接。原文是英文的也要输出全新的内容。
+2. **输出语言**：与核心关键词语言一致（关键词是中文就全部输出中文）。
+3. **数量对齐**：必须正好输出 ${blocks.length} 个内容块，每块之间只用 ||| 分隔，顺序与原文字块一一对应。不要加序号、不要加解释、不要加空块。
+4. **长度约束**：严格按每个块标注的长度要求输出，按钮就是短短几个字，不要写成句子。
+5. **关键词布局**：核心关键词"${keywordArray[0]}"自然分布在标题和段落中（本组合计出现约${Math.max(3, Math.ceil(blocks.length / 3))}次），按钮等短文字不强求。避免"XX行业${keywordArray[0]}"这种生硬的机械组合，要写成"${keywordArray[0]}解决方案"“专业的${keywordArray[0]}服务"这类自然表达。
+6. **内容质量**：段落合计约${chunkTarget}字，内容专业、具体、可信，与业务描述高度相关，不要空洞套话。
 
-请生成高质量、对SEO有利的内容，每个块的新内容用 ||| 分隔：`;
+直接输出 ${blocks.length} 个内容块，用 ||| 分隔：`;
     }
 
-    buildOptimizePrompt(parts, siteTitle, siteDescription, keywordArray) {
-        return `你是一个专业的SEO优化专家。请优化以下内容，使其更符合SEO要求。
+    buildOptimizePrompt(parts, blocks, siteTitle, siteDescription, keywordArray) {
+        return `你是一个专业的SEO优化专家。请对以下 ${parts.length} 个内容块做最终优化。
 
 网站核心信息：
 - 网站标题：${siteTitle}
 - 业务描述：${siteDescription}
 - 核心关键词：${keywordArray.join(', ')}
 
-当前生成的内容（需要优化）：
-${parts.map((part, i) => `内容块${i + 1}: ${part}`).join('\n\n')}
+当前内容块（[]内是该块的类型与长度要求）：
+${parts.map((part, i) => {
+    const block = blocks && blocks[i];
+    const hint = block ? `[${this.getBlockTypeDisplayName(block.name)} | ${this.getBlockLengthRule(block)}] ` : '';
+    return `内容块${i + 1}: ${hint}${part}`;
+}).join('\n\n')}
 
 优化要求：
-1. **关键词优化**：
-   - 确保核心关键词"${keywordArray[0]}"在内容中占比最高
-   - 每个内容块都要包含至少一次核心关键词
-   - 关键词分布自然，避免堆砌
+1. **关键词**：核心关键词"${keywordArray[0]}"分布自然，标题和长段落尽量包含，短文字（按钮等）不强求；避免堆砌。
+2. **修复机械组合**：把"XX行业${keywordArray[0]}"“XX领域${keywordArray[0]}"这类生硬拼接改为自然表达（如"${keywordArray[0]}解决方案"“专业的${keywordArray[0]}服务"）。
+3. **内容过滤**：出现培训、学院、报告、课程、教育、学习等词时，替换为服务、解决方案、专业、定制、优化等商业化词汇。
+4. **长度**：严格遵守每个块标注的长度要求，不要把短文字改长。
+5. **格式**：必须保持 ${parts.length} 个内容块，顺序不变，每块之间只用 ||| 分隔，不要加序号或解释。
 
-2. **内容过滤**：
-   - 删除或替换这些词：培训、学院、报告、课程、教育、学习
-   - 替换为更商业化的词汇：服务、解决方案、专业、定制、优化
-
-3. **内容质量**：
-   - 保持专业性和商业性
-   - 确保内容与${siteDescription}高度相关
-   - 每个块的内容都要有价值，不要空洞
-
-4. **保持格式**：
-   - 保持${parts.length}个内容块
-   - 每个块之间用 ||| 分隔
-   - 不要添加序号或额外标记
-
-请直接输出优化后的${parts.length}个内容块，用 ||| 分隔：`;
-    }
-
-    buildFixMechanicalPrompt(parts, keywordArray) {
-        return `请检查并修复内容中的机械组合问题。
-
-当前内容：
-${parts.map((part, i) => `内容块${i + 1}: ${part}`).join('\n\n')}
-
-唯一任务：
-修复类似"XX行业${keywordArray[0]}"或"XX领域${keywordArray[0]}"这种机械组合。
-
-举例说明（以"印度支付系统"为例）：
-❌ 错误："电信运营印度支付系统"、"农业科技印度支付系统"
-✅ 正确："印度支付系统解决方案"、"专业的印度支付系统服务"
-
-修复规则：
-1. 只修改明显的机械组合
-2. 其他内容完全保持不变
-3. 保持${parts.length}个内容块
-4. 保持每个块的长度不变
-5. 用 ||| 分隔
-
-直接输出修复后的${parts.length}个内容块，用 ||| 分隔：`;
+直接输出优化后的 ${parts.length} 个内容块，用 ||| 分隔：`;
     }
 
     parseAIResponse(content) {
@@ -572,8 +801,7 @@ ${parts.map((part, i) => `内容块${i + 1}: ${part}`).join('\n\n')}
                 trimmed.includes('分割符') ||
                 trimmed.includes('以下是') ||
                 trimmed.includes('为您生成') ||
-                trimmed.includes('优化后') ||
-                trimmed.length < 3) {
+                trimmed.includes('优化后')) {
                 return false;
             }
             return true;
@@ -591,7 +819,7 @@ ${parts.map((part, i) => `内容块${i + 1}: ${part}`).join('\n\n')}
             // 移除引号
             part = part.replace(/^["'`]|["'`]$/g, '');
             return part.trim();
-        }).filter(text => text.length > 2);
+        }).filter(text => text.length > 0); // 按钮等超短文本也是合法块，只过滤空块
     }
 
     applyBlacklist(parts) {
@@ -647,71 +875,117 @@ ${parts.map((part, i) => `内容块${i + 1}: ${part}`).join('\n\n')}
         }
     }
 
-    async generateContent(blocks, siteTitle, siteDescription, keywords, apiKey, claudeModel) {
-        const keywordArray = keywords.split(',').map(k => k.trim()).filter(k => k);
-
-        const currentTotal = blocks.reduce((sum, block) => {
-            const content = this.getBlockTextContent(block);
-            return sum + (content ? content.split(' ').length : 0);
-        }, 0);
-
-        let targetTotal = Math.max(800, currentTotal);
-        if (currentTotal < 800) {
-            targetTotal = 1000;
-        }
-
-        const keywordDensity = Math.max(2, Math.round(targetTotal * 0.02));
-
-        // 第一步：初始生成
-        this.sendProgress(1, 3, '正在生成初始内容...');
-        const prompt = this.buildInitialPrompt(blocks, siteTitle, siteDescription, keywordArray, targetTotal, keywordDensity);
-
+    // 单批生成：数量不匹配返回 null（由调用方决定重试或跳过），API 错误直接抛出
+    async generateChunk(chunk, siteTitle, siteDescription, keywordArray, chunkTarget, apiKey, claudeModel, strict) {
+        const prompt = this.buildInitialPrompt(chunk, siteTitle, siteDescription, keywordArray, chunkTarget, strict);
         const response = await this.callAPI(apiKey, prompt, claudeModel);
 
         if (!response || !response.success) {
             throw new Error(`API调用失败: ${response?.error || '未知错误'}`);
         }
 
-        let parts = this.parseAIResponse(response.content);
-
-        // 第二步：SEO 优化
-        this.sendProgress(2, 3, '正在进行SEO优化...');
-        try {
-            const optimizePrompt = this.buildOptimizePrompt(parts, siteTitle, siteDescription, keywordArray);
-            const optimizeResponse = await this.callAPI(apiKey, optimizePrompt, claudeModel);
-
-            if (optimizeResponse && optimizeResponse.success) {
-                const optimizedParts = this.parseAIResponse(optimizeResponse.content);
-                const cleanedParts = this.applyBlacklist(optimizedParts);
-
-                if (cleanedParts.length === parts.length) {
-                    parts = cleanedParts;
-                }
-            }
-        } catch (error) {
-            console.warn('内容优化失败，使用原始内容:', error);
+        const parts = this.parseAIResponse(response.content);
+        if (parts.length !== chunk.length) {
+            console.warn(`批次块数量不匹配: 期望 ${chunk.length}，实际 ${parts.length}`);
+            return null;
         }
-
-        // 第三步：修复机械组合
-        this.sendProgress(3, 3, '正在修复机械组合问题...');
-        try {
-            const fixPrompt = this.buildFixMechanicalPrompt(parts, keywordArray);
-            const fixResponse = await this.callAPI(apiKey, fixPrompt, claudeModel);
-
-            if (fixResponse && fixResponse.success) {
-                const fixedParts = this.parseAIResponse(fixResponse.content);
-                if (fixedParts.length === parts.length) {
-                    parts = fixedParts;
-                }
-            }
-        } catch (error) {
-            console.warn('修复机械组合失败，使用原内容:', error);
-        }
-
         return parts;
     }
 
+    // 分批生成：每批数量严格对齐，避免长页面一次性生成被截断导致漏替换/错位。
+    // 返回与 blocks 等长的数组，生成失败的批次对应位置为 null（保留原文）。
+    async generateContent(blocks, siteTitle, siteDescription, keywords, apiKey, claudeModel) {
+        const keywordArray = keywords.split(',').map(k => k.trim()).filter(k => k);
+
+        const CHUNK_SIZE = 10;
+        const chunks = [];
+        for (let i = 0; i < blocks.length; i += CHUNK_SIZE) {
+            chunks.push(blocks.slice(i, i + CHUNK_SIZE));
+        }
+
+        const totalTarget = 1000; // 页面段落总字数目标
+        const chunkTarget = Math.max(150, Math.ceil(totalTarget / chunks.length));
+
+        const results = new Array(blocks.length).fill(null);
+        const totalSteps = chunks.length * 2;
+        let failedChunks = 0;
+
+        for (let c = 0; c < chunks.length; c++) {
+            const chunk = chunks[c];
+            const offset = c * CHUNK_SIZE;
+
+            // 第一步：生成（数量不匹配时严格重试一次）
+            this.sendProgress(c * 2 + 1, totalSteps, `正在生成内容（批次 ${c + 1}/${chunks.length}）...`);
+            let parts = await this.generateChunk(chunk, siteTitle, siteDescription, keywordArray, chunkTarget, apiKey, claudeModel, false);
+            if (!parts) {
+                parts = await this.generateChunk(chunk, siteTitle, siteDescription, keywordArray, chunkTarget, apiKey, claudeModel, true);
+            }
+            if (!parts) {
+                // 两次都对不齐数量：该批保留原文，绝不错位替换
+                failedChunks++;
+                continue;
+            }
+
+            parts = this.applyBlacklist(parts);
+
+            // 第二步：SEO 优化 + 机械组合修复（失败则使用初稿）
+            this.sendProgress(c * 2 + 2, totalSteps, `正在SEO优化（批次 ${c + 1}/${chunks.length}）...`);
+            try {
+                const optimizePrompt = this.buildOptimizePrompt(parts, chunk, siteTitle, siteDescription, keywordArray);
+                const optimizeResponse = await this.callAPI(apiKey, optimizePrompt, claudeModel);
+
+                if (optimizeResponse && optimizeResponse.success) {
+                    const optimizedParts = this.parseAIResponse(optimizeResponse.content);
+                    if (optimizedParts.length === parts.length) {
+                        parts = this.applyBlacklist(optimizedParts);
+                    }
+                }
+            } catch (error) {
+                console.warn('SEO优化失败，使用初稿内容:', error);
+            }
+
+            parts.forEach((part, i) => {
+                results[offset + i] = part;
+            });
+        }
+
+        if (failedChunks === chunks.length) {
+            throw new Error('所有批次生成失败，请重试或更换模型');
+        }
+
+        return results;
+    }
+
     getBlockTypeDisplayName(blockName) {
+        if (blockName && blockName.startsWith('elementor/')) {
+            const widgetType = blockName.slice('elementor/'.length);
+            const elementorNames = {
+                'heading': '标题',
+                'text-editor': '文本编辑器',
+                'button': '按钮',
+                'icon-box': '图标框',
+                'image-box': '图片框',
+                'icon-list': '图标列表',
+                'testimonial': '用户评价',
+                'testimonial-carousel': '评价轮播',
+                'counter': '计数器',
+                'call-to-action': '行动号召',
+                'flip-box': '翻转盒',
+                'alert': '提醒框',
+                'blockquote': '引用',
+                'animated-headline': '动态标题',
+                'accordion': '手风琴',
+                'toggle': '折叠面板',
+                'tabs': '选项卡',
+                'price-table': '价格表',
+                'price-list': '价格列表',
+                'slides': '幻灯片',
+                'progress': '进度条',
+                'unknown': '组件'
+            };
+            return (elementorNames[widgetType] || widgetType) + ' · Elementor';
+        }
+
         const displayNames = {
             'core/paragraph': '段落',
             'core/heading': '标题',
@@ -728,8 +1002,8 @@ ${parts.map((part, i) => `内容块${i + 1}: ${part}`).join('\n\n')}
         return displayNames[blockName] || '文字块';
     }
 
-    getEditableTexts() {
-        this.scanForGutenbergBlocks();
+    async getEditableTexts() {
+        await this.scanForBlocks();
         return this.textBlocks.map((block, index) => ({
             index: index,
             text: this.getBlockTextContent(block).trim(),
@@ -737,6 +1011,7 @@ ${parts.map((part, i) => `内容块${i + 1}: ${part}`).join('\n\n')}
             blockTypeName: this.getBlockTypeDisplayName(block.name),
             clientId: block.clientId,
             isDOMBlock: block.isDOMBlock || false,
+            isElementorBlock: block.isElementorBlock || false,
             isCounterBlock: block.isCounterBlock || false,
             counterIdentifier: block.counterIdentifier || null
         }));
@@ -753,48 +1028,49 @@ ${parts.map((part, i) => `内容块${i + 1}: ${part}`).join('\n\n')}
 
     setupMessageListener() {
         chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-            switch(request.action) {
-                case 'scanElements': {
-                    const texts = this.getEditableTexts();
-                    sendResponse({success: true, texts: texts, count: texts.length});
-                    break;
-                }
-
-                case 'highlightElements':
-                    this.highlightGutenbergBlocks();
-                    sendResponse({success: true});
-                    break;
-
-                case 'removeHighlights':
-                    this.removeHighlights();
-                    sendResponse({success: true});
-                    break;
-
-                case 'replaceText': {
-                    const replacements = this.replaceText(request.rules);
-                    sendResponse({success: true, replacements: replacements});
-                    break;
-                }
-
-                case 'smartReplace':
-                    this.smartReplace(
-                        request.siteTitle,
-                        request.siteDescription,
-                        request.keywords,
-                        request.apiKey,
-                        request.claudeModel
-                    ).then(result => sendResponse(result));
-                    break;
-
-                case 'checkGutenberg':
-                    sendResponse({isGutenberg: this.isGutenbergPage});
-                    break;
-
-                default:
-                    sendResponse({success: false, error: 'Unknown action'});
-            }
+            this.handleMessage(request)
+                .then(response => sendResponse(response))
+                .catch(error => sendResponse({ success: false, error: error.message }));
             return true;
         });
+    }
+
+    async handleMessage(request) {
+        switch (request.action) {
+            case 'scanElements': {
+                const texts = await this.getEditableTexts();
+                return { success: true, texts: texts, count: texts.length };
+            }
+
+            case 'highlightElements':
+                await this.highlightBlocks();
+                return { success: true };
+
+            case 'removeHighlights':
+                this.removeHighlights();
+                return { success: true };
+
+            case 'replaceText': {
+                const replacements = await this.replaceText(request.rules);
+                return { success: true, replacements: replacements };
+            }
+
+            case 'smartReplace':
+                return this.smartReplace(
+                    request.siteTitle,
+                    request.siteDescription,
+                    request.keywords,
+                    request.apiKey,
+                    request.claudeModel
+                );
+
+            case 'checkGutenberg':
+                this.detectEditor();
+                return { isGutenberg: !!this.editorType, editorType: this.editorType };
+
+            default:
+                return { success: false, error: 'Unknown action' };
+        }
     }
 }
 
