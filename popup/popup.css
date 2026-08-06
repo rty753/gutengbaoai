@@ -34,6 +34,24 @@ body {
     font-weight: 600;
 }
 
+.header-row {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+}
+
+#pinBtn {
+    background: rgba(255, 255, 255, 0.2);
+    border: 1px solid rgba(255, 255, 255, 0.5);
+    color: #fff;
+    flex-shrink: 0;
+}
+
+#pinBtn:hover {
+    background: rgba(255, 255, 255, 0.35);
+}
+
 /* 状态标签 - 高对比度 */
 .status {
     font-size: 13px;

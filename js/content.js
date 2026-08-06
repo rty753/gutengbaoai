@@ -136,7 +136,7 @@ class GutenbergTextReplacer {
         }
 
         // 桥接不可用（旧版 Chrome / Elementor 未加载）时回退到预览 iframe 的 DOM 扫描
-        console.warn('Elementor 桥接扫描失败，回退到 DOM 扫描:', result && result.error);
+        console.info('Elementor 桥接扫描失败，回退到 DOM 扫描:', result && result.error);
         this.scanElementorDOM();
     }
 
@@ -863,6 +863,9 @@ ${parts.map((part, i) => {
     }
 
     sendProgress(step, total, message) {
+        if (this.panel) {
+            this.panel.onProgress(step, total, message);
+        }
         try {
             chrome.runtime.sendMessage({
                 action: 'progressUpdate',
@@ -873,6 +876,301 @@ ${parts.map((part, i) => {
         } catch (e) {
             // 静默忽略
         }
+    }
+
+    async openPanel() {
+        if (!this.panel) {
+            this.panel = new FloatingPanel(this);
+        }
+        await this.panel.open();
+    }
+
+    // 扫描页面主体内的所有图片位（含背景图），并测量实际渲染尺寸用于裁剪
+    async scanPageImages() {
+        this.detectEditor();
+        if (this.editorType !== 'elementor') {
+            return { success: false, error: '图片替换目前仅支持 Elementor 编辑器' };
+        }
+
+        const result = await this.callElementorBridge('scanImages');
+        if (!result || !result.success) {
+            return { success: false, error: (result && result.error) || '桥接不可用，请刷新页面重试' };
+        }
+
+        const doc = this.getElementorPreviewDocument();
+        const items = result.items.map((item, index) => {
+            let width = 1600;
+            let height = 900;
+
+            if (doc) {
+                const el = doc.querySelector(`[data-id="${item.elementId}"]`);
+                if (el) {
+                    let target = el;
+                    // 普通图片组件测 <img> 本身，背景图测容器
+                    if (!/background|bg/i.test(item.settingKey) && item.elType === 'widget') {
+                        target = el.querySelector('img') || el;
+                    }
+                    const rect = target.getBoundingClientRect();
+                    if (rect.width > 20 && rect.height > 20) {
+                        width = Math.round(rect.width);
+                        height = Math.round(rect.height);
+                    }
+                }
+            }
+
+            // 大图/小图分类：真正影响页面效果的是大图（背景、横幅、板块配图），
+            // 小图多为头像、图标类装饰
+            const isLarge = width >= 600 || (width * height) >= 150000;
+
+            return Object.assign({}, item, {
+                index: index,
+                width: width,
+                height: height,
+                sizeClass: isLarge ? 'large' : 'small'
+            });
+        });
+
+        this.pageImages = items;
+        return { success: true, items: items };
+    }
+
+    base64ToFile(base64, contentType, filename) {
+        const binary = atob(base64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) {
+            bytes[i] = binary.charCodeAt(i);
+        }
+        return new File([bytes], filename, { type: contentType });
+    }
+
+    // 通过 WordPress 原生 async-upload.php 上传到媒体库（复用当前登录会话）
+    async uploadToMediaLibrary(base64, contentType, filename) {
+        if (!this.uploadConfig) {
+            const cfg = await this.callElementorBridge('getUploadConfig');
+            if (!cfg || !cfg.success) {
+                return { success: false, error: (cfg && cfg.error) || '获取上传凭证失败' };
+            }
+            this.uploadConfig = cfg;
+        }
+
+        const file = this.base64ToFile(base64, contentType, filename);
+        const form = new FormData();
+        form.append('name', filename);
+        form.append('action', 'upload-attachment');
+        form.append('_wpnonce', this.uploadConfig.nonce);
+        form.append('async-upload', file, filename);
+
+        const uploadUrl = new URL('async-upload.php', window.location.href).href;
+        const response = await fetch(uploadUrl, {
+            method: 'POST',
+            body: form,
+            credentials: 'same-origin'
+        });
+
+        if (!response.ok) {
+            return { success: false, error: `上传请求失败 (${response.status})` };
+        }
+
+        const json = await response.json().catch(() => null);
+        if (!json || !json.success || !json.data || !json.data.url) {
+            const reason = json && json.data && json.data.message ? json.data.message : '未知原因';
+            return { success: false, error: `媒体库拒绝上传：${reason}` };
+        }
+
+        return { success: true, id: json.data.id, url: json.data.url };
+    }
+
+    // 尽力设置附件的 alt/标题（需要 REST nonce，拿不到就静默跳过，不影响主流程）
+    async trySetAttachmentAlt(attachmentId, alt) {
+        if (!this.uploadConfig || !this.uploadConfig.restNonce || !alt) return;
+        try {
+            await fetch(new URL(`/wp-json/wp/v2/media/${attachmentId}`, window.location.origin).href, {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: {
+                    'X-WP-Nonce': this.uploadConfig.restNonce,
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({ alt_text: alt, title: alt })
+            });
+        } catch (e) {
+            // 静默：alt 是锦上添花
+        }
+    }
+
+    loadImageFromBase64(base64, contentType) {
+        return new Promise((resolve, reject) => {
+            const im = new Image();
+            im.onload = () => resolve(im);
+            im.onerror = () => reject(new Error('图片解码失败'));
+            im.src = `data:${contentType};base64,${base64}`;
+        });
+    }
+
+    // 在 canvas 上绘制文字水印（白字+暗色描影，四角可选）
+    drawWatermark(ctx, canvasW, canvasH, wm) {
+        if (!wm || !wm.text) return;
+
+        const fontSize = Math.max(13, Math.round(canvasW * 0.022));
+        const pad = Math.max(8, Math.round(canvasW * 0.018));
+        ctx.font = `600 ${fontSize}px -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif`;
+
+        const textWidth = ctx.measureText(wm.text).width;
+        let x, y;
+        switch (wm.pos) {
+            case 'tl': x = pad; y = pad + fontSize; break;
+            case 'tr': x = canvasW - pad - textWidth; y = pad + fontSize; break;
+            case 'bl': x = pad; y = canvasH - pad; break;
+            default:   x = canvasW - pad - textWidth; y = canvasH - pad; // br
+        }
+
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.6)';
+        ctx.shadowBlur = Math.max(2, Math.round(fontSize * 0.25));
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = 1;
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+        ctx.fillText(wm.text, x, y);
+        ctx.shadowColor = 'transparent';
+    }
+
+    // 给已裁剪好的图片加水印（Unsplash 路径用，不改变尺寸）
+    async applyWatermark(base64, contentType, wm) {
+        if (!wm || !wm.text) {
+            return { base64: base64, contentType: contentType };
+        }
+
+        const img = await this.loadImageFromBase64(base64, contentType);
+        const canvas = document.createElement('canvas');
+        canvas.width = img.width;
+        canvas.height = img.height;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0);
+        this.drawWatermark(ctx, canvas.width, canvas.height, wm);
+
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+        return { base64: dataUrl.split(',')[1], contentType: 'image/jpeg' };
+    }
+
+    // 把生成图裁剪成图片位的精确比例并压缩为 JPEG（网页加载速度优先）：
+    // AI 模型只有几种固定尺寸，先生成最接近的，再用 canvas cover 裁剪到目标比例
+    async resizeImageForSlot(base64, contentType, item, wm) {
+        const targetW = Math.min(1920, Math.max(400, item.width * 2));
+        const targetH = Math.max(1, Math.round(targetW * (item.height / item.width)));
+
+        const img = await this.loadImageFromBase64(base64, contentType);
+
+        const canvas = document.createElement('canvas');
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+
+        // cover 裁剪：铺满目标比例，居中裁掉多余部分，不变形
+        const scale = Math.max(targetW / img.width, targetH / img.height);
+        const sw = targetW / scale;
+        const sh = targetH / scale;
+        const sx = (img.width - sw) / 2;
+        const sy = (img.height - sh) / 2;
+        ctx.drawImage(img, sx, sy, sw, sh, 0, 0, targetW, targetH);
+
+        this.drawWatermark(ctx, targetW, targetH, wm);
+
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+        return { base64: dataUrl.split(',')[1], contentType: 'image/jpeg' };
+    }
+
+    // AI 生成图入库：裁剪压缩（含水印） → 上传媒体库 → 写回附件
+    async replacePageImageFromData(item, base64, contentType, alt, filename, wm) {
+        let resized;
+        try {
+            resized = await this.resizeImageForSlot(base64, contentType, item, wm);
+        } catch (e) {
+            return { success: false, error: e.message };
+        }
+
+        const up = await this.uploadToMediaLibrary(resized.base64, resized.contentType, filename);
+        if (!up.success) return up;
+
+        await this.trySetAttachmentAlt(up.id, alt);
+
+        const result = await this.callElementorBridge('update', {
+            meta: {
+                elementId: item.elementId,
+                settingKey: item.settingKey,
+                repeater: item.repeater || null
+            },
+            value: { url: up.url, id: up.id, alt: alt || '' }
+        });
+
+        if (!result || !result.success) {
+            return { success: false, error: (result && result.error) || '写回图片设置失败' };
+        }
+        return { success: true };
+    }
+
+    // 替换指定图片位：下载裁剪好的 Unsplash 图 → 上传到本站媒体库 → 写回附件 URL/ID
+    // 全程本站域名，页面不依赖 Unsplash（SEO 站点必须资源自持）
+    async replacePageImage(item, photo, alt, filenameBase, seq, wm) {
+        const w = Math.min(2400, item.width * 2);
+        const h = Math.min(2400, item.height * 2);
+        // fm=jpg：统一转 JPEG，避免 WP 旧版本拒收 webp/avif
+        const cropUrl = `${photo.raw}&fm=jpg&q=80&fit=crop&w=${w}&h=${h}`;
+
+        const dl = await chrome.runtime.sendMessage({ action: 'downloadImage', url: cropUrl });
+        if (!dl || !dl.success) {
+            return { success: false, error: (dl && dl.error) || '图片下载失败' };
+        }
+
+        let fileData = { base64: dl.base64, contentType: dl.contentType || 'image/jpeg' };
+        if (wm && wm.text) {
+            try {
+                fileData = await this.applyWatermark(fileData.base64, fileData.contentType, wm);
+            } catch (e) {
+                // 水印失败不阻断替换，用原图继续
+                console.info('水印绘制失败，使用原图:', e.message);
+            }
+        }
+
+        const filename = `${filenameBase}-${seq}.jpg`;
+        const up = await this.uploadToMediaLibrary(fileData.base64, fileData.contentType, filename);
+        if (!up.success) {
+            return up;
+        }
+
+        await this.trySetAttachmentAlt(up.id, alt);
+
+        const result = await this.callElementorBridge('update', {
+            meta: {
+                elementId: item.elementId,
+                settingKey: item.settingKey,
+                repeater: item.repeater || null
+            },
+            value: { url: up.url, id: up.id, alt: alt || '' }
+        });
+
+        if (!result || !result.success) {
+            return { success: false, error: (result && result.error) || '写回图片设置失败' };
+        }
+        return { success: true };
+    }
+
+    // 替换页面主体内所有按钮链接（编辑器文档不含菜单/页尾，天然排除）
+    // 多个链接按页面顺序循环分配
+    async replaceButtonLinks(urls) {
+        const cleaned = (urls || []).map(u => String(u).trim()).filter(u => u);
+        if (cleaned.length === 0) {
+            return { success: false, error: '请先填写至少一个链接' };
+        }
+
+        this.detectEditor();
+        if (!this.editorType) {
+            return { success: false, error: '未检测到受支持的编辑器' };
+        }
+
+        const result = await this.callElementorBridge('replaceLinks', { urls: cleaned }, 15000);
+        if (!result) {
+            return { success: false, error: '桥接不可用，请刷新页面后重试' };
+        }
+        return result;
     }
 
     // 单批生成：数量不匹配返回 null（由调用方决定重试或跳过），API 错误直接抛出
@@ -886,7 +1184,8 @@ ${parts.map((part, i) => {
 
         const parts = this.parseAIResponse(response.content);
         if (parts.length !== chunk.length) {
-            console.warn(`批次块数量不匹配: 期望 ${chunk.length}，实际 ${parts.length}`);
+            // 预期内情况：调用方会自动带严格提示词重试，用 info 避免出现在扩展 Errors 页
+            console.info(`批次块数量不匹配: 期望 ${chunk.length}，实际 ${parts.length}，将重试`);
             return null;
         }
         return parts;
@@ -1068,9 +1367,937 @@ ${parts.map((part, i) => {
                 this.detectEditor();
                 return { isGutenberg: !!this.editorType, editorType: this.editorType };
 
+            case 'openFloatingPanel':
+                await this.openPanel();
+                return { success: true };
+
+            case 'replaceButtonLinks':
+                return this.replaceButtonLinks(request.urls);
+
             default:
                 return { success: false, error: 'Unknown action' };
         }
+    }
+}
+
+// ========== 页面内浮动面板（钉住模式） ==========
+// Chrome 的 popup 点击页面外部必然关闭（浏览器行为），
+// 钉住后改用注入页面的可拖动面板，与 popup 共享 chrome.storage 数据。
+class FloatingPanel {
+    constructor(replacer) {
+        this.replacer = replacer;
+        this.el = null;
+        this.generating = false;
+    }
+
+    $(id) {
+        return this.el ? this.el.querySelector('#' + id) : null;
+    }
+
+    async open() {
+        if (this.el) {
+            this.el.style.display = 'flex';
+            this.refreshStatus();
+            return;
+        }
+        this.build();
+        this.bindEvents();
+        await this.restoreState();
+        this.refreshStatus();
+    }
+
+    build() {
+        const panel = document.createElement('div');
+        panel.className = 'gtr-panel';
+        panel.innerHTML = `
+            <div class="gtr-panel-header">
+                <span class="gtr-panel-title">📌 智能文字替换</span>
+                <span class="gtr-panel-status" id="gtr-status"></span>
+                <button class="gtr-panel-close" id="gtr-close" title="关闭面板">×</button>
+            </div>
+            <div class="gtr-panel-body">
+                <div class="gtr-row">
+                    <button id="gtr-scan" class="gtr-btn gtr-btn-primary">扫描文字</button>
+                    <button id="gtr-highlight" class="gtr-btn">高亮</button>
+                    <button id="gtr-unhighlight" class="gtr-btn">取消高亮</button>
+                </div>
+                <div class="gtr-info" id="gtr-scan-info">点击"扫描文字"识别页面中的可编辑文字</div>
+
+                <label class="gtr-label">Claude API Key</label>
+                <div class="gtr-row">
+                    <input type="password" id="gtr-apikey" class="gtr-input" placeholder="输入 Claude API Key">
+                    <button id="gtr-test" class="gtr-btn">测试</button>
+                </div>
+
+                <label class="gtr-label">模型选择 <span class="gtr-model-status" id="gtr-model-status"></span></label>
+                <select id="gtr-model" class="gtr-input">
+                    <option value="">-- 请先测试API Key --</option>
+                </select>
+
+                <label class="gtr-label">网站标题</label>
+                <input type="text" id="gtr-title" class="gtr-input" placeholder="输入网站标题">
+
+                <label class="gtr-label">网站描述</label>
+                <textarea id="gtr-desc" class="gtr-input gtr-textarea" placeholder="简述网站或业务内容"></textarea>
+
+                <label class="gtr-label">核心关键词</label>
+                <input type="text" id="gtr-keywords" class="gtr-input" placeholder="关键词，用逗号分隔">
+
+                <button id="gtr-generate" class="gtr-btn gtr-btn-generate">生成内容并替换页面文字</button>
+
+                <label class="gtr-label">按钮链接替换（每行一个URL，多个则按顺序循环分配）</label>
+                <textarea id="gtr-links" class="gtr-input gtr-textarea" placeholder="https://example.com/&#10;https://example2.com/"></textarea>
+                <button id="gtr-replace-links" class="gtr-btn gtr-btn-links">替换页面按钮链接</button>
+
+                <label class="gtr-label">图片来源</label>
+                <div class="gtr-source-row">
+                    <label class="gtr-radio-label"><input type="radio" name="gtr-img-source" value="unsplash" checked> Unsplash 图库</label>
+                    <label class="gtr-radio-label"><input type="radio" name="gtr-img-source" value="ai"> AI 生成 (OpenAI)</label>
+                </div>
+
+                <div id="gtr-unsplash-block">
+                    <label class="gtr-label">Unsplash Access Key</label>
+                    <input type="password" id="gtr-unsplash-key" class="gtr-input" placeholder="输入 Unsplash Access Key">
+
+                    <label class="gtr-label">图片搜索词（英文效果最好）</label>
+                    <input type="text" id="gtr-img-query" class="gtr-input" placeholder="例如：payment fintech business">
+                </div>
+
+                <div id="gtr-ai-block" style="display: none;">
+                    <label class="gtr-label">OpenAI API Key</label>
+                    <div class="gtr-row">
+                        <input type="password" id="gtr-openai-key" class="gtr-input" placeholder="输入 OpenAI API Key">
+                        <button id="gtr-openai-models" class="gtr-btn">获取模型</button>
+                    </div>
+
+                    <label class="gtr-label">图片模型（默认最佳）</label>
+                    <select id="gtr-openai-model" class="gtr-input">
+                        <option value="">-- 请先获取模型 --</option>
+                    </select>
+
+                    <label class="gtr-label">质量（影响费用与生成速度）</label>
+                    <select id="gtr-ai-quality" class="gtr-input">
+                        <option value="low">低（最便宜）</option>
+                        <option value="medium" selected>中（推荐）</option>
+                        <option value="high">高（最贵）</option>
+                    </select>
+
+                    <label class="gtr-label">风格描述（整页图片保持一致的关键）</label>
+                    <input type="text" id="gtr-ai-style" class="gtr-input" value="modern corporate fintech style, deep purple and blue accents, clean minimal composition, photorealistic">
+
+                    <label class="gtr-checkbox-label">
+                        <input type="checkbox" id="gtr-ai-with-text"> 图片带文字（默认纯图，勾选后把网站标题渲染进图中）
+                    </label>
+                </div>
+
+                <label class="gtr-checkbox-label">
+                    <input type="checkbox" id="gtr-wm-enabled" checked> 添加水印（两种图源都生效）
+                </label>
+                <div class="gtr-row" id="gtr-wm-config">
+                    <input type="text" id="gtr-wm-text" class="gtr-input" placeholder="水印文字（默认当前域名）">
+                    <select id="gtr-wm-pos" class="gtr-input gtr-wm-pos">
+                        <option value="br" selected>右下角</option>
+                        <option value="bl">左下角</option>
+                        <option value="tr">右上角</option>
+                        <option value="tl">左上角</option>
+                    </select>
+                </div>
+
+                <div class="gtr-row">
+                    <button id="gtr-scan-images" class="gtr-btn gtr-btn-primary">扫描图片</button>
+                    <button id="gtr-replace-images" class="gtr-btn gtr-btn-images">替换选中图片</button>
+                </div>
+                <div class="gtr-img-toolbar" id="gtr-img-toolbar" style="display: none;">
+                    <label class="gtr-img-selectall-label">
+                        <input type="checkbox" id="gtr-img-selectall"> 全选
+                    </label>
+                    <button id="gtr-img-select-large" class="gtr-btn gtr-btn-small">只选大图</button>
+                    <button id="gtr-img-select-small" class="gtr-btn gtr-btn-small">只选小图</button>
+                    <span id="gtr-img-count"></span>
+                </div>
+                <div class="gtr-img-list" id="gtr-img-list" style="display: none;"></div>
+
+                <div class="gtr-list-header">
+                    <span>发现的文字内容</span>
+                    <button id="gtr-refresh" class="gtr-btn gtr-btn-small">刷新列表</button>
+                </div>
+                <div class="gtr-list" id="gtr-list">
+                    <div class="gtr-empty">暂未扫描</div>
+                </div>
+            </div>
+            <div class="gtr-panel-footer">
+                <div class="gtr-info" id="gtr-result"></div>
+            </div>
+        `;
+        document.body.appendChild(panel);
+        this.el = panel;
+    }
+
+    bindEvents() {
+        this.$('gtr-close').addEventListener('click', () => {
+            this.el.style.display = 'none';
+        });
+
+        this.$('gtr-scan').addEventListener('click', () => this.scan());
+        this.$('gtr-refresh').addEventListener('click', () => this.scan());
+        this.$('gtr-highlight').addEventListener('click', () => this.replacer.highlightBlocks());
+        this.$('gtr-unhighlight').addEventListener('click', () => this.replacer.removeHighlights());
+        this.$('gtr-test').addEventListener('click', () => this.testApiKey());
+        this.$('gtr-generate').addEventListener('click', () => this.generate());
+        this.$('gtr-replace-links').addEventListener('click', () => this.replaceLinks());
+
+        this.$('gtr-links').addEventListener('input', () => {
+            chrome.storage.local.set({ buttonLinks: this.$('gtr-links').value });
+        });
+
+        this.$('gtr-scan-images').addEventListener('click', () => this.scanImages());
+        this.$('gtr-replace-images').addEventListener('click', () => this.replaceImages());
+        this.$('gtr-unsplash-key').addEventListener('input', () => {
+            chrome.storage.local.set({ unsplashKey: this.$('gtr-unsplash-key').value.trim() });
+        });
+        this.$('gtr-img-query').addEventListener('input', () => {
+            chrome.storage.local.set({ imageQuery: this.$('gtr-img-query').value });
+        });
+        this.$('gtr-img-selectall').addEventListener('change', () => {
+            const checked = this.$('gtr-img-selectall').checked;
+            this.el.querySelectorAll('.gtr-img-check').forEach(cb => { cb.checked = checked; });
+            this.updateImageCount();
+        });
+        this.$('gtr-img-select-large').addEventListener('click', () => this.selectImagesByClass('large'));
+        this.$('gtr-img-select-small').addEventListener('click', () => this.selectImagesByClass('small'));
+
+        // 图源切换
+        this.el.querySelectorAll('input[name="gtr-img-source"]').forEach(radio => {
+            radio.addEventListener('change', () => {
+                const source = this.getImageSource();
+                this.$('gtr-unsplash-block').style.display = source === 'unsplash' ? 'block' : 'none';
+                this.$('gtr-ai-block').style.display = source === 'ai' ? 'block' : 'none';
+                chrome.storage.local.set({ imgSource: source });
+            });
+        });
+
+        this.$('gtr-openai-key').addEventListener('input', () => {
+            chrome.storage.local.set({ openaiKey: this.$('gtr-openai-key').value.trim() });
+        });
+        this.$('gtr-openai-models').addEventListener('click', () => this.fetchOpenaiModels());
+        this.$('gtr-openai-model').addEventListener('change', () => {
+            chrome.storage.local.set({ openaiImageModel: this.$('gtr-openai-model').value });
+        });
+        this.$('gtr-ai-quality').addEventListener('change', () => {
+            chrome.storage.local.set({ aiQuality: this.$('gtr-ai-quality').value });
+        });
+        this.$('gtr-ai-style').addEventListener('input', () => {
+            chrome.storage.local.set({ aiStyle: this.$('gtr-ai-style').value });
+        });
+        this.$('gtr-ai-with-text').addEventListener('change', () => {
+            chrome.storage.local.set({ aiWithText: this.$('gtr-ai-with-text').checked });
+        });
+
+        this.$('gtr-wm-enabled').addEventListener('change', () => {
+            const on = this.$('gtr-wm-enabled').checked;
+            this.$('gtr-wm-config').style.display = on ? 'flex' : 'none';
+            chrome.storage.local.set({ wmEnabled: on });
+        });
+        this.$('gtr-wm-text').addEventListener('input', () => {
+            chrome.storage.local.set({ wmText: this.$('gtr-wm-text').value });
+        });
+        this.$('gtr-wm-pos').addEventListener('change', () => {
+            chrome.storage.local.set({ wmPos: this.$('gtr-wm-pos').value });
+        });
+
+        this.$('gtr-model').addEventListener('change', () => {
+            const model = this.$('gtr-model').value;
+            if (model) chrome.storage.local.set({ claudeModel: model });
+        });
+
+        // 表单自动保存（与 popup 共用同一批存储键）
+        const saveForm = () => {
+            chrome.storage.local.set({
+                siteTitle: this.$('gtr-title').value,
+                siteDescription: this.$('gtr-desc').value,
+                keywords: this.$('gtr-keywords').value
+            });
+        };
+        ['gtr-title', 'gtr-desc', 'gtr-keywords'].forEach(id => {
+            this.$(id).addEventListener('input', saveForm);
+        });
+        this.$('gtr-apikey').addEventListener('input', () => {
+            chrome.storage.local.set({ apiKey: this.$('gtr-apikey').value.trim() });
+        });
+
+        this.setupDrag();
+    }
+
+    setupDrag() {
+        const header = this.el.querySelector('.gtr-panel-header');
+        header.addEventListener('mousedown', (e) => {
+            if (e.target.closest('button')) return;
+            e.preventDefault();
+
+            const rect = this.el.getBoundingClientRect();
+            const dx = e.clientX - rect.left;
+            const dy = e.clientY - rect.top;
+
+            const onMove = (ev) => {
+                const x = Math.max(0, Math.min(ev.clientX - dx, window.innerWidth - rect.width));
+                const y = Math.max(0, Math.min(ev.clientY - dy, window.innerHeight - 48));
+                this.el.style.left = x + 'px';
+                this.el.style.top = y + 'px';
+                this.el.style.right = 'auto';
+            };
+            const onUp = () => {
+                document.removeEventListener('mousemove', onMove);
+                document.removeEventListener('mouseup', onUp);
+                chrome.storage.local.set({
+                    gtrPanelPosition: { left: this.el.style.left, top: this.el.style.top }
+                });
+            };
+            document.addEventListener('mousemove', onMove);
+            document.addEventListener('mouseup', onUp);
+        });
+    }
+
+    async restoreState() {
+        try {
+            const data = await chrome.storage.local.get([
+                'apiKey', 'siteTitle', 'siteDescription', 'keywords',
+                'claudeModel', 'savedModels', 'gtrPanelPosition', 'buttonLinks',
+                'unsplashKey', 'imageQuery',
+                'imgSource', 'openaiKey', 'openaiModels', 'openaiImageModel',
+                'aiQuality', 'aiStyle', 'aiWithText',
+                'wmEnabled', 'wmText', 'wmPos'
+            ]);
+
+            if (data.buttonLinks) this.$('gtr-links').value = data.buttonLinks;
+            if (data.unsplashKey) this.$('gtr-unsplash-key').value = data.unsplashKey;
+            if (data.imageQuery) this.$('gtr-img-query').value = data.imageQuery;
+
+            if (data.openaiKey) this.$('gtr-openai-key').value = data.openaiKey;
+            if (data.aiQuality) this.$('gtr-ai-quality').value = data.aiQuality;
+            if (data.aiStyle) this.$('gtr-ai-style').value = data.aiStyle;
+            if (data.aiWithText) this.$('gtr-ai-with-text').checked = true;
+            if (data.openaiModels && data.openaiModels.length > 0) {
+                this.fillOpenaiModels(data.openaiModels, data.openaiImageModel || '');
+            }
+            if (data.wmEnabled === false) {
+                this.$('gtr-wm-enabled').checked = false;
+                this.$('gtr-wm-config').style.display = 'none';
+            }
+            if (data.wmText) this.$('gtr-wm-text').value = data.wmText;
+            if (data.wmPos) this.$('gtr-wm-pos').value = data.wmPos;
+
+            if (data.imgSource === 'ai') {
+                const radio = this.el.querySelector('input[name="gtr-img-source"][value="ai"]');
+                if (radio) {
+                    radio.checked = true;
+                    this.$('gtr-unsplash-block').style.display = 'none';
+                    this.$('gtr-ai-block').style.display = 'block';
+                }
+            }
+
+            if (data.apiKey) this.$('gtr-apikey').value = data.apiKey;
+            if (data.siteTitle) this.$('gtr-title').value = data.siteTitle;
+            if (data.siteDescription) this.$('gtr-desc').value = data.siteDescription;
+            if (data.keywords) this.$('gtr-keywords').value = data.keywords;
+            if (data.savedModels && data.savedModels.length > 0) {
+                this.fillModels(data.savedModels, data.claudeModel || '');
+            }
+            if (data.gtrPanelPosition && data.gtrPanelPosition.left) {
+                this.el.style.left = data.gtrPanelPosition.left;
+                this.el.style.top = data.gtrPanelPosition.top;
+                this.el.style.right = 'auto';
+            }
+        } catch (e) {
+            // 静默
+        }
+    }
+
+    refreshStatus() {
+        this.replacer.detectEditor();
+        const statusEl = this.$('gtr-status');
+        const names = { gutenberg: '古腾堡', elementor: 'Elementor' };
+        if (this.replacer.editorType) {
+            statusEl.textContent = names[this.replacer.editorType] + ' ✓';
+            statusEl.className = 'gtr-panel-status gtr-status-ok';
+        } else {
+            statusEl.textContent = '未检测到编辑器';
+            statusEl.className = 'gtr-panel-status gtr-status-error';
+        }
+    }
+
+    fillModels(models, selectedId) {
+        const select = this.$('gtr-model');
+        const chatModels = models.filter(m => m.id && m.id.startsWith('claude-'));
+        if (chatModels.length === 0) return;
+
+        chatModels.sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
+
+        select.innerHTML = '';
+        chatModels.forEach(model => {
+            const option = document.createElement('option');
+            option.value = model.id;
+            option.textContent = model.display_name || model.id;
+            select.appendChild(option);
+        });
+        if (selectedId && chatModels.some(m => m.id === selectedId)) {
+            select.value = selectedId;
+        }
+        this.$('gtr-model-status').textContent = `${chatModels.length} 个可用`;
+    }
+
+    async testApiKey() {
+        const apiKey = this.$('gtr-apikey').value.trim();
+        if (!apiKey || apiKey.length < 10) {
+            this.showResult('请先输入完整的 API Key');
+            return;
+        }
+
+        const btn = this.$('gtr-test');
+        btn.disabled = true;
+        btn.textContent = '连接中';
+        try {
+            await chrome.storage.local.set({ apiKey: apiKey });
+            const response = await chrome.runtime.sendMessage({ action: 'listModels', apiKey: apiKey });
+            if (response && response.success && response.models) {
+                await chrome.storage.local.set({ savedModels: response.models });
+                this.fillModels(response.models, this.$('gtr-model').value);
+                this.showResult('API Key 验证成功');
+            } else {
+                this.showResult(`测试失败：${response?.error || '未知错误'}`);
+            }
+        } catch (e) {
+            this.showResult(`测试失败：${e.message}`);
+        } finally {
+            btn.disabled = false;
+            btn.textContent = '测试';
+        }
+    }
+
+    async scan() {
+        this.$('gtr-scan-info').textContent = '正在扫描...';
+        const texts = await this.replacer.getEditableTexts();
+        this.$('gtr-scan-info').textContent = `发现 ${texts.length} 个可编辑文字元素`;
+
+        const list = this.$('gtr-list');
+        list.innerHTML = '';
+        if (texts.length === 0) {
+            const empty = document.createElement('div');
+            empty.className = 'gtr-empty';
+            empty.textContent = '暂未扫描到文字块';
+            list.appendChild(empty);
+            return;
+        }
+        texts.forEach((item, index) => {
+            const row = document.createElement('div');
+            row.className = 'gtr-item';
+
+            const num = document.createElement('span');
+            num.className = 'gtr-item-num';
+            num.textContent = index + 1;
+
+            const content = document.createElement('span');
+            content.className = 'gtr-item-text';
+            content.title = item.text;
+            content.textContent = `[${item.blockTypeName}] ${item.text}`;
+
+            row.appendChild(num);
+            row.appendChild(content);
+            list.appendChild(row);
+        });
+    }
+
+    onProgress(step, total, message) {
+        if (this.generating) {
+            this.$('gtr-generate').textContent = `${step}/${total} ${message}`;
+        }
+    }
+
+    async generate() {
+        const apiKey = this.$('gtr-apikey').value.trim();
+        const claudeModel = this.$('gtr-model').value;
+        const siteTitle = this.$('gtr-title').value.trim();
+        const siteDescription = this.$('gtr-desc').value.trim();
+        const keywords = this.$('gtr-keywords').value.trim();
+
+        if (!apiKey) return this.showResult('请先输入 API Key');
+        if (!claudeModel) return this.showResult('请先测试 API Key 并选择模型');
+        if (!siteTitle || !siteDescription || !keywords) {
+            return this.showResult('请填写完整的网站标题、描述和关键词');
+        }
+
+        const btn = this.$('gtr-generate');
+        const originalText = btn.textContent;
+        btn.disabled = true;
+        this.generating = true;
+
+        try {
+            const result = await this.replacer.smartReplace(siteTitle, siteDescription, keywords, apiKey, claudeModel);
+            if (result && result.success) {
+                const total = result.total || result.replacements;
+                const suffix = result.replacements < total ? `（${total - result.replacements} 个未替换）` : '';
+                this.showResult(`完成！已替换 ${result.replacements}/${total} 个文字元素${suffix}`);
+                setTimeout(() => this.scan(), 800);
+            } else {
+                this.showResult(`生成失败：${result?.error || '未知错误'}`);
+            }
+        } catch (e) {
+            this.showResult(`生成出错：${e.message}`);
+        } finally {
+            this.generating = false;
+            btn.disabled = false;
+            btn.textContent = originalText;
+        }
+    }
+
+    async replaceLinks() {
+        const urls = this.$('gtr-links').value
+            .split(/\n+/)
+            .map(s => s.trim())
+            .filter(Boolean);
+
+        if (urls.length === 0) {
+            return this.showResult('请输入至少一个链接（每行一个）');
+        }
+
+        const btn = this.$('gtr-replace-links');
+        const originalText = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = '正在替换链接...';
+
+        try {
+            const result = await this.replacer.replaceButtonLinks(urls);
+            if (result && result.success) {
+                this.showResult(`已替换 ${result.replaced}/${result.totalFound} 个按钮链接（${urls.length} 个URL循环分配）`);
+            } else {
+                this.showResult(`链接替换失败：${result?.error || '未知错误'}`);
+            }
+        } catch (e) {
+            this.showResult(`链接替换出错：${e.message}`);
+        } finally {
+            btn.disabled = false;
+            btn.textContent = originalText;
+        }
+    }
+
+    // ========== 图片替换 ==========
+
+    describeImageItem(item) {
+        const keyNames = {
+            'image': '图片',
+            'background_image': '背景图',
+            '_background_image': '背景图',
+            'background_overlay_image': '背景叠加图',
+            'testimonial_image': '人物图'
+        };
+        const typeNames = {
+            'image': '图片组件',
+            'image-box': '图片框',
+            'section': '区块',
+            'container': '容器',
+            'column': '栏',
+            'testimonial': '用户评价',
+            'uael-infobox': '信息框'
+        };
+        const keyName = keyNames[item.settingKey] || item.settingKey;
+        const typeName = typeNames[item.widgetType] || item.widgetType;
+        return `${typeName} · ${keyName} · ${item.width}×${item.height}`;
+    }
+
+    // 图片位的稳定标识（重新扫描后据此还原勾选状态）
+    imageItemKey(item) {
+        const rep = item.repeater ? `${item.repeater.key}:${item.repeater.index}` : '';
+        return `${item.elementId}::${item.settingKey}::${rep}`;
+    }
+
+    // preserveSelection: 替换后自动刷新时传入之前勾选的集合，保持勾选不变；
+    // 手动点"扫描图片"不传，回到默认只勾大图
+    async scanImages(preserveSelection) {
+        const btn = this.$('gtr-scan-images');
+        btn.disabled = true;
+        try {
+            const result = await this.replacer.scanPageImages();
+            if (!result.success) {
+                this.showResult(result.error);
+                return;
+            }
+            this.imageItems = result.items;
+            this.renderImages(preserveSelection);
+            if (!preserveSelection) {
+                this.showResult(`发现 ${result.items.length} 个图片位（含背景图）`);
+            }
+        } finally {
+            btn.disabled = false;
+        }
+    }
+
+    renderImages(preserveSelection) {
+        const list = this.$('gtr-img-list');
+        const toolbar = this.$('gtr-img-toolbar');
+        list.innerHTML = '';
+
+        if (!this.imageItems || this.imageItems.length === 0) {
+            toolbar.style.display = 'none';
+            list.style.display = 'none';
+            return;
+        }
+
+        // 大图排前面（真正影响页面效果的），默认只勾选大图
+        const sorted = [...this.imageItems].sort((a, b) =>
+            (a.sizeClass === b.sizeClass) ? a.index - b.index : (a.sizeClass === 'large' ? -1 : 1));
+
+        sorted.forEach((item) => {
+            const row = document.createElement('label');
+            row.className = 'gtr-img-item';
+
+            const cb = document.createElement('input');
+            cb.type = 'checkbox';
+            cb.className = 'gtr-img-check';
+            cb.checked = preserveSelection ?
+                preserveSelection.has(this.imageItemKey(item)) :
+                item.sizeClass === 'large';
+            cb.dataset.index = item.index;
+            cb.dataset.sizeClass = item.sizeClass;
+            cb.addEventListener('change', () => this.updateImageCount());
+
+            const thumb = document.createElement('img');
+            thumb.className = 'gtr-img-thumb';
+            thumb.src = item.url;
+            thumb.loading = 'lazy';
+
+            const tag = document.createElement('span');
+            tag.className = 'gtr-img-tag ' + (item.sizeClass === 'large' ? 'gtr-img-tag-large' : 'gtr-img-tag-small');
+            tag.textContent = item.sizeClass === 'large' ? '大图' : '小图';
+
+            const info = document.createElement('span');
+            info.className = 'gtr-img-info';
+            info.textContent = this.describeImageItem(item);
+            info.title = item.url;
+
+            row.appendChild(cb);
+            row.appendChild(thumb);
+            row.appendChild(tag);
+            row.appendChild(info);
+            list.appendChild(row);
+        });
+
+        toolbar.style.display = 'flex';
+        list.style.display = 'block';
+        this.updateImageCount();
+    }
+
+    selectImagesByClass(sizeClass) {
+        this.el.querySelectorAll('.gtr-img-check').forEach(cb => {
+            cb.checked = cb.dataset.sizeClass === sizeClass;
+        });
+        this.$('gtr-img-selectall').checked = false;
+        this.updateImageCount();
+    }
+
+    updateImageCount() {
+        const checks = this.el.querySelectorAll('.gtr-img-check');
+        const selected = this.el.querySelectorAll('.gtr-img-check:checked');
+        this.$('gtr-img-count').textContent = `已选 ${selected.length}/${checks.length}`;
+    }
+
+    // 按需拉取候选图：缓存搜索结果，光标逐张前进；
+    // 最多取前5页（150张，再往后相关性太差），耗尽后从头循环
+    async getNextPhotos(accessKey, query, count) {
+        if (!this.photoCache || this.photoCache.query !== query) {
+            this.photoCache = { query: query, photos: [], cursor: 0, page: 0, done: false };
+        }
+        const cache = this.photoCache;
+
+        while (!cache.done && (cache.photos.length - cache.cursor) < count) {
+            const search = await chrome.runtime.sendMessage({
+                action: 'unsplashSearch',
+                accessKey: accessKey,
+                query: query,
+                page: cache.page + 1
+            });
+
+            if (!search || !search.success) {
+                if (cache.photos.length === 0) {
+                    throw new Error((search && search.error) || '未知错误');
+                }
+                cache.done = true;
+                break;
+            }
+
+            cache.page++;
+            const known = new Set(cache.photos.map(p => p.id));
+            search.photos.forEach(p => {
+                if (!known.has(p.id)) cache.photos.push(p);
+            });
+
+            if (search.photos.length < 30 || cache.page >= 5) {
+                cache.done = true;
+            }
+        }
+
+        const out = [];
+        for (let i = 0; i < count; i++) {
+            if (cache.cursor >= cache.photos.length) cache.cursor = 0;
+            out.push(cache.photos[cache.cursor++]);
+        }
+        return out;
+    }
+
+    getImageSource() {
+        const checked = this.el.querySelector('input[name="gtr-img-source"]:checked');
+        return checked ? checked.value : 'unsplash';
+    }
+
+    // 水印选项：默认开启，文字默认当前站点域名
+    getWatermarkOptions() {
+        if (!this.$('gtr-wm-enabled').checked) return null;
+        const text = this.$('gtr-wm-text').value.trim() || window.location.hostname;
+        return { text: text, pos: this.$('gtr-wm-pos').value };
+    }
+
+    fillOpenaiModels(models, selectedId) {
+        const select = this.$('gtr-openai-model');
+        select.innerHTML = '';
+        models.forEach((id, i) => {
+            const option = document.createElement('option');
+            option.value = id;
+            option.textContent = i === 0 ? `${id}（最佳）` : id;
+            select.appendChild(option);
+        });
+        // 默认选最佳（排序后的第一个），有历史选择且仍可用则恢复
+        select.value = (selectedId && models.includes(selectedId)) ? selectedId : models[0];
+        chrome.storage.local.set({ openaiImageModel: select.value });
+    }
+
+    async fetchOpenaiModels() {
+        const apiKey = this.$('gtr-openai-key').value.trim();
+        if (!apiKey) return this.showResult('请先输入 OpenAI API Key');
+
+        const btn = this.$('gtr-openai-models');
+        btn.disabled = true;
+        btn.textContent = '获取中';
+        try {
+            const response = await chrome.runtime.sendMessage({ action: 'openaiListImageModels', apiKey: apiKey });
+            if (response && response.success) {
+                await chrome.storage.local.set({ openaiModels: response.models });
+                this.fillOpenaiModels(response.models, this.$('gtr-openai-model').value);
+                this.showResult(`获取到 ${response.models.length} 个图片模型，已默认选择最佳`);
+            } else {
+                this.showResult(`获取模型失败：${response?.error || '未知错误'}`);
+            }
+        } finally {
+            btn.disabled = false;
+            btn.textContent = '获取模型';
+        }
+    }
+
+    // AI 模型只有固定尺寸，按图片位宽高比选最接近的方向
+    aiSizeForItem(item, model) {
+        const ratio = item.width / item.height;
+        if (model.startsWith('dall-e-2')) return '1024x1024';
+        if (model === 'dall-e-3') {
+            return ratio > 1.2 ? '1792x1024' : (ratio < 0.83 ? '1024x1792' : '1024x1024');
+        }
+        return ratio > 1.2 ? '1536x1024' : (ratio < 0.83 ? '1024x1536' : '1024x1024');
+    }
+
+    // 提示词 = 业务上下文 + 图片位角色 + 统一风格串（整页一致的关键） + 文字开关
+    buildAiPrompt(item, ctx) {
+        const parts = [];
+        parts.push(`Professional website marketing image. Theme: ${ctx.keyword}.`);
+        if (ctx.title) parts.push(`Brand/site: ${ctx.title}.`);
+        if (ctx.desc) parts.push(`Business context: ${ctx.desc.slice(0, 300)}`);
+
+        const isBg = /background|bg/i.test(item.settingKey);
+        if (isBg) {
+            parts.push('Usage: wide page background banner. Soft low-contrast abstract or environmental scene with generous negative space, suitable for overlaying white text. No close-up faces.');
+        } else if (item.sizeClass === 'large') {
+            parts.push('Usage: featured section image with a clear subject related to the theme.');
+        } else {
+            parts.push('Usage: small thumbnail-size image. One simple, minimal subject, uncluttered.');
+        }
+
+        if (ctx.style) {
+            parts.push(`Consistent series style (must match other images on the same page): ${ctx.style}.`);
+        }
+
+        if (ctx.withText) {
+            const text = ctx.title || ctx.keyword;
+            parts.push(`Render the short text "${text}" prominently and elegantly in the image, characters must be accurate.`);
+        } else {
+            parts.push('IMPORTANT: absolutely no text, no letters, no numbers, no typography, no logos, no watermarks anywhere in the image.');
+        }
+
+        return parts.join('\n');
+    }
+
+    async replaceImagesWithAI(selected) {
+        const apiKey = this.$('gtr-openai-key').value.trim();
+        const model = this.$('gtr-openai-model').value;
+        const quality = this.$('gtr-ai-quality').value;
+
+        if (!apiKey) return this.showResult('请先输入 OpenAI API Key');
+        if (!model) return this.showResult('请先点击"获取模型"并选择图片模型');
+
+        // 生图要花钱：用浏览器原生确认框，点"确定"立即开始，无歧义
+        const price = { low: 0.011, medium: 0.042, high: 0.167 }[quality] || 0.042;
+        const est = (price * selected.length).toFixed(2);
+        const ok = window.confirm(
+            `将用 ${model}（${quality} 质量）生成 ${selected.length} 张图片\n` +
+            `预计费用约 $${est}\n\n点"确定"立即开始生成`
+        );
+        if (!ok) {
+            this.showResult('已取消 AI 生成');
+            return;
+        }
+
+        const ctx = {
+            keyword: this.$('gtr-keywords').value.split(/[,，]/)[0].trim() || this.$('gtr-title').value.trim(),
+            title: this.$('gtr-title').value.trim(),
+            desc: this.$('gtr-desc').value.trim(),
+            style: this.$('gtr-ai-style').value.trim(),
+            withText: this.$('gtr-ai-with-text').checked
+        };
+        if (!ctx.keyword) return this.showResult('请先填写核心关键词（用于生成提示词）');
+
+        const alt = ctx.keyword;
+        const filenameBase = 'ai-' + ctx.keyword.toLowerCase().replace(/[^a-z0-9一-龥]+/g, '-').replace(/^-|-$/g, '')
+            + '-' + Date.now().toString(36);
+
+        const btn = this.$('gtr-replace-images');
+        const originalText = btn.textContent;
+        btn.disabled = true;
+
+        try {
+            let replaced = 0;
+            let lastError = '';
+            for (let i = 0; i < selected.length; i++) {
+                btn.textContent = `AI生成中 ${i + 1}/${selected.length}（较慢请稍候）...`;
+                this.showResult(`AI 正在生成第 ${i + 1}/${selected.length} 张（每张约15-60秒，请耐心等待）...`, true);
+                const item = selected[i];
+
+                const gen = await chrome.runtime.sendMessage({
+                    action: 'openaiGenerateImage',
+                    apiKey: apiKey,
+                    model: model,
+                    prompt: this.buildAiPrompt(item, ctx),
+                    size: this.aiSizeForItem(item, model),
+                    quality: quality
+                });
+
+                if (!gen || !gen.success) {
+                    lastError = (gen && gen.error) || '生成失败';
+                    this.showResult(`第 ${i + 1} 张生成失败：${lastError}`, true);
+                    continue;
+                }
+
+                btn.textContent = `上传入库 ${i + 1}/${selected.length}...`;
+                this.showResult(`第 ${i + 1}/${selected.length} 张已生成，正在上传到媒体库...`, true);
+                const res = await this.replacer.replacePageImageFromData(
+                    item, gen.base64, gen.contentType || 'image/png', alt, `${filenameBase}-${i + 1}.jpg`,
+                    this.getWatermarkOptions());
+                if (res.success) {
+                    replaced++;
+                } else {
+                    lastError = res.error || '';
+                }
+            }
+
+            const failNote = replaced < selected.length && lastError ? `；失败原因：${lastError}` : '';
+            this.showResult(`AI 已生成并替换 ${replaced}/${selected.length} 张图片，均已存入媒体库${failNote}`);
+
+            const selectionKeys = new Set(selected.map(item => this.imageItemKey(item)));
+            setTimeout(() => this.scanImages(selectionKeys), 1000);
+        } catch (e) {
+            this.showResult(`AI 生成出错：${e.message}`);
+        } finally {
+            btn.disabled = false;
+            btn.textContent = originalText;
+        }
+    }
+
+    async replaceImages() {
+        if (!this.imageItems || this.imageItems.length === 0) {
+            return this.showResult('请先点击"扫描图片"');
+        }
+
+        const selected = [];
+        this.el.querySelectorAll('.gtr-img-check:checked').forEach(cb => {
+            const item = this.imageItems[parseInt(cb.dataset.index, 10)];
+            if (item) selected.push(item);
+        });
+        if (selected.length === 0) return this.showResult('请至少勾选一张图片');
+
+        if (this.getImageSource() === 'ai') {
+            return this.replaceImagesWithAI(selected);
+        }
+
+        const accessKey = this.$('gtr-unsplash-key').value.trim();
+        const query = this.$('gtr-img-query').value.trim();
+
+        if (!accessKey) return this.showResult('请先输入 Unsplash Access Key');
+        if (!query) return this.showResult('请输入图片搜索词（英文效果最好）');
+
+        const btn = this.$('gtr-replace-images');
+        const originalText = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = '正在搜索图片...';
+
+        try {
+            // 光标式取图：每替换一张只消费一张候选，而不是整页翻30张，
+            // 保证多次"换一批"时始终用的是相关性最高的前排结果
+            let photos;
+            try {
+                photos = await this.getNextPhotos(accessKey, query, selected.length);
+            } catch (e) {
+                this.showResult(`图片搜索失败：${e.message}`);
+                return;
+            }
+
+            // alt 用站点核心关键词（第一个），没有则用搜索词
+            const firstKeyword = this.$('gtr-keywords').value.split(/[,，]/)[0].trim();
+            const alt = firstKeyword || query;
+
+            // SEO 友好文件名：搜索词 slug + 批次标识
+            const filenameBase = query.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+                + '-' + Date.now().toString(36);
+
+            const wm = this.getWatermarkOptions();
+
+            let replaced = 0;
+            let lastError = '';
+            for (let i = 0; i < selected.length; i++) {
+                btn.textContent = `下载上传中 ${i + 1}/${selected.length}...`;
+                this.showResult(`正在下载上传第 ${i + 1}/${selected.length} 张...`, true);
+                const res = await this.replacer.replacePageImage(selected[i], photos[i], alt, filenameBase, i + 1, wm);
+                if (res.success) {
+                    replaced++;
+                } else {
+                    lastError = res.error || '';
+                }
+            }
+
+            const failNote = replaced < selected.length && lastError ? `；失败原因：${lastError}` : '';
+            this.showResult(`已替换 ${replaced}/${selected.length} 张图片，均已存入媒体库${failNote}`);
+
+            // 刷新缩略图但保持当前勾选，方便对同一批图连续"换一批"
+            const selectionKeys = new Set(selected.map(item => this.imageItemKey(item)));
+            setTimeout(() => this.scanImages(selectionKeys), 1000);
+        } catch (e) {
+            this.showResult(`图片替换出错：${e.message}`);
+        } finally {
+            btn.disabled = false;
+            btn.textContent = originalText;
+        }
+    }
+
+    // sticky: 进度类消息不自动消失，直到被下一条消息覆盖
+    showResult(message, sticky) {
+        const el = this.$('gtr-result');
+        el.textContent = message;
+        if (sticky) return;
+        setTimeout(() => {
+            if (el.textContent === message) el.textContent = '';
+        }, 10000);
     }
 }
 

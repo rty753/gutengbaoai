@@ -101,6 +101,18 @@ class PopupManager {
             this.testApiKey();
         });
 
+        document.getElementById('pinBtn').addEventListener('click', () => {
+            this.pinToPage();
+        });
+
+        document.getElementById('replaceLinksBtn').addEventListener('click', () => {
+            this.replaceButtonLinks();
+        });
+
+        document.getElementById('pinForImagesBtn').addEventListener('click', () => {
+            this.pinToPage();
+        });
+
         // 模型选择变更时立即保存
         document.getElementById('claudeModel').addEventListener('change', () => {
             const model = document.getElementById('claudeModel').value;
@@ -108,6 +120,16 @@ class PopupManager {
                 chrome.storage.local.set({ claudeModel: model });
             }
         });
+    }
+
+    // 把插件界面以可拖动浮动面板形式钉到页面上（popup 点外部必关闭是浏览器行为，无法更改）
+    async pinToPage() {
+        const response = await this.sendMessageToTab({ action: 'openFloatingPanel' });
+        if (response && response.success) {
+            window.close();
+        } else {
+            this.updateResultInfo('无法在当前页面打开面板，请刷新页面后重试');
+        }
     }
 
     // ========== 模型管理 ==========
@@ -373,13 +395,51 @@ class PopupManager {
         }
     }
 
+    // ========== 按钮链接替换 ==========
+
+    async replaceButtonLinks() {
+        const urls = document.getElementById('buttonLinks').value
+            .split(/\n+/)
+            .map(s => s.trim())
+            .filter(Boolean);
+
+        if (urls.length === 0) {
+            this.updateResultInfo('请输入至少一个链接（每行一个）');
+            return;
+        }
+
+        const btn = document.getElementById('replaceLinksBtn');
+        const originalText = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = '正在替换链接...';
+
+        try {
+            await chrome.storage.local.set({ buttonLinks: document.getElementById('buttonLinks').value });
+
+            const response = await this.sendMessageToTab({ action: 'replaceButtonLinks', urls: urls });
+
+            if (response && response.success) {
+                this.updateResultInfo(`已替换 ${response.replaced}/${response.totalFound} 个按钮链接（${urls.length} 个URL循环分配）`);
+            } else {
+                this.updateResultInfo(`链接替换失败：${response?.error || '未知错误'}`);
+            }
+        } catch (error) {
+            this.updateResultInfo(`链接替换出错：${error.message}`);
+        } finally {
+            btn.disabled = false;
+            btn.textContent = originalText;
+        }
+    }
+
     // ========== 数据持久化 ==========
 
     async loadSavedData() {
         try {
             const result = await chrome.storage.local.get([
-                'apiKey', 'siteTitle', 'siteDescription', 'keywords', 'claudeModel'
+                'apiKey', 'siteTitle', 'siteDescription', 'keywords', 'claudeModel', 'buttonLinks'
             ]);
+
+            if (result.buttonLinks) document.getElementById('buttonLinks').value = result.buttonLinks;
 
             if (result.siteTitle) document.getElementById('siteTitle').value = result.siteTitle;
             if (result.siteDescription) document.getElementById('siteDescription').value = result.siteDescription;
@@ -414,6 +474,11 @@ class PopupManager {
         siteTitle.addEventListener('input', saveFormData);
         siteDescription.addEventListener('input', saveFormData);
         keywords.addEventListener('input', saveFormData);
+
+        const buttonLinks = document.getElementById('buttonLinks');
+        buttonLinks.addEventListener('input', () => {
+            chrome.storage.local.set({ buttonLinks: buttonLinks.value });
+        });
     }
 
     updateResultInfo(message) {

@@ -223,6 +223,220 @@
         }
     }
 
+    // ========== 图片扫描 ==========
+
+    // Elementor 图片控件的值形如 { url, id, size?, alt? }；链接控件没有 id 字段，可区分
+    const IMAGE_KEY_PATTERN = /(image|img|photo|logo|bg)/i;
+
+    function isImageObject(v) {
+        return !!v && typeof v === 'object' && !Array.isArray(v) &&
+            Object.prototype.hasOwnProperty.call(v, 'url') &&
+            Object.prototype.hasOwnProperty.call(v, 'id') &&
+            typeof v.url === 'string' && v.url.trim() !== '';
+    }
+
+    function collectImages(el, out) {
+        const settings = el.settings || {};
+
+        // 图片可能挂在 widget 上，也可能是 section/column/container 的背景；
+        // _background_image 等下划线开头的高级设置也是真实图片位，不跳过
+        Object.keys(settings).forEach(function (key) {
+            const value = settings[key];
+            if (isImageObject(value) && IMAGE_KEY_PATTERN.test(key)) {
+                out.push({
+                    elementId: el.id,
+                    elType: el.elType,
+                    widgetType: el.widgetType || el.elType,
+                    settingKey: key,
+                    repeater: null,
+                    url: value.url
+                });
+            } else if (Array.isArray(value)) {
+                value.forEach(function (item, index) {
+                    if (!item || typeof item !== 'object') return;
+                    Object.keys(item).forEach(function (field) {
+                        const v = item[field];
+                        if (isImageObject(v) && IMAGE_KEY_PATTERN.test(field)) {
+                            out.push({
+                                elementId: el.id,
+                                elType: el.elType,
+                                widgetType: el.widgetType || el.elType,
+                                settingKey: field,
+                                repeater: { key: key, index: index, itemId: item._id || null },
+                                url: v.url
+                            });
+                        }
+                    });
+                });
+            }
+        });
+
+        (el.elements || []).forEach(function (child) {
+            collectImages(child, out);
+        });
+    }
+
+    function scanImages() {
+        if (!isReady()) {
+            return { success: false, error: 'Elementor 编辑器尚未加载完成' };
+        }
+        try {
+            const tree = window.elementor.elements.toJSON();
+            const out = [];
+            tree.forEach(function (el) {
+                collectImages(el, out);
+            });
+            return { success: true, items: out };
+        } catch (error) {
+            return { success: false, error: error.message };
+        }
+    }
+
+    // ========== 媒体库上传凭证 ==========
+
+    // 编辑器页面加载了 wp.media，其 plupload 配置里带媒体上传 nonce；
+    // REST nonce（用于设置图片 alt）不一定存在，尽力获取
+    function getUploadConfig() {
+        let nonce = null;
+        let restNonce = null;
+        try {
+            nonce = window._wpPluploadSettings &&
+                window._wpPluploadSettings.defaults &&
+                window._wpPluploadSettings.defaults.multipart_params &&
+                window._wpPluploadSettings.defaults.multipart_params._wpnonce;
+        } catch (e) { /* 静默 */ }
+        try {
+            restNonce = (window.wpApiSettings && window.wpApiSettings.nonce) || null;
+        } catch (e) { /* 静默 */ }
+
+        if (!nonce) {
+            return { success: false, error: '未找到媒体上传凭证，请确认已登录 WordPress 后台' };
+        }
+        return { success: true, nonce: nonce, restNonce: restNonce };
+    }
+
+    // ========== 按钮链接替换 ==========
+
+    // Elementor 链接控件的值形如 { url: '', is_external: '', nofollow: '', ... }
+    function isLinkObject(v) {
+        return !!v && typeof v === 'object' && !Array.isArray(v) &&
+            Object.prototype.hasOwnProperty.call(v, 'url');
+    }
+
+    // 按钮类：button widget 本体，或字段名含 button/btn/cta；
+    // 其他链接控件仅在已有非空 url（含 "#" 占位）时才替换，避免给无链接的标题等强加链接
+    function shouldReplaceLink(widgetType, key, value) {
+        if (widgetType === 'button') return true;
+        if (/(button|btn|cta)/i.test(key)) return true;
+        return !!(value.url && String(value.url).trim() !== '');
+    }
+
+    function collectLinkJobs(el, jobs) {
+        if (el.elType === 'widget') {
+            const settings = el.settings || {};
+
+            Object.keys(settings).forEach(function (key) {
+                if (key.charAt(0) === '_' || !/link/i.test(key)) return;
+                const value = settings[key];
+                if (isLinkObject(value) && shouldReplaceLink(el.widgetType, key, value)) {
+                    jobs.push({
+                        meta: { elementId: el.id, settingKey: key, repeater: null },
+                        current: value
+                    });
+                }
+            });
+
+            // repeater 项内的链接（icon-list / slides 等）
+            Object.keys(settings).forEach(function (key) {
+                const value = settings[key];
+                if (!Array.isArray(value)) return;
+                value.forEach(function (item, index) {
+                    if (!item || typeof item !== 'object') return;
+                    Object.keys(item).forEach(function (field) {
+                        if (field.charAt(0) === '_' || !/link/i.test(field)) return;
+                        const v = item[field];
+                        if (isLinkObject(v) && shouldReplaceLink(el.widgetType, field, v)) {
+                            jobs.push({
+                                meta: {
+                                    elementId: el.id,
+                                    settingKey: field,
+                                    repeater: { key: key, index: index, itemId: item._id || null }
+                                },
+                                current: v
+                            });
+                        }
+                    });
+                });
+            });
+        }
+
+        (el.elements || []).forEach(function (child) {
+            collectLinkJobs(child, jobs);
+        });
+    }
+
+    function replaceElementorLinks(urls) {
+        const tree = window.elementor.elements.toJSON();
+        const jobs = [];
+        tree.forEach(function (el) {
+            collectLinkJobs(el, jobs);
+        });
+
+        let replaced = 0;
+        const errors = [];
+        jobs.forEach(function (job, i) {
+            const url = urls[i % urls.length];
+            const newValue = Object.assign({}, job.current, { url: url });
+            const result = update(job.meta, newValue);
+            if (result.success) {
+                replaced++;
+            } else {
+                errors.push(result.error);
+            }
+        });
+
+        return { success: true, replaced: replaced, totalFound: jobs.length, errors: errors.slice(0, 3) };
+    }
+
+    function replaceGutenbergLinks(urls) {
+        try {
+            const select = window.wp.data.select('core/block-editor');
+            const dispatch = window.wp.data.dispatch('core/block-editor');
+            if (!select || !dispatch || !dispatch.updateBlockAttributes) {
+                return { success: false, error: '块编辑器API不可用' };
+            }
+
+            const targets = [];
+            (function walk(blocks) {
+                blocks.forEach(function (b) {
+                    if (b.name === 'core/button') targets.push(b);
+                    if (b.innerBlocks && b.innerBlocks.length) walk(b.innerBlocks);
+                });
+            })(select.getBlocks());
+
+            targets.forEach(function (b, i) {
+                dispatch.updateBlockAttributes(b.clientId, { url: urls[i % urls.length] });
+            });
+
+            return { success: true, replaced: targets.length, totalFound: targets.length };
+        } catch (error) {
+            return { success: false, error: error.message };
+        }
+    }
+
+    function replaceLinks(urls) {
+        if (!Array.isArray(urls) || urls.length === 0) {
+            return { success: false, error: '未提供链接' };
+        }
+        if (isReady()) {
+            return replaceElementorLinks(urls);
+        }
+        if (window.wp && window.wp.data) {
+            return replaceGutenbergLinks(urls);
+        }
+        return { success: false, error: '编辑器尚未加载完成' };
+    }
+
     window.addEventListener('GTR_BRIDGE_REQUEST', function (event) {
         let data;
         try {
@@ -242,6 +456,15 @@
                 break;
             case 'update':
                 result = update(data.payload.meta, data.payload.value);
+                break;
+            case 'replaceLinks':
+                result = replaceLinks(data.payload.urls);
+                break;
+            case 'scanImages':
+                result = scanImages();
+                break;
+            case 'getUploadConfig':
+                result = getUploadConfig();
                 break;
             default:
                 result = { success: false, error: 'Unknown bridge action: ' + data.action };

@@ -10,7 +10,10 @@
     <div class="container">
         <header class="header">
             <h1>智能文字替换</h1>
-            <div class="status" id="status">检测页面中...</div>
+            <div class="header-row">
+                <div class="status" id="status">检测页面中...</div>
+                <button id="pinBtn" class="btn btn-secondary btn-small" title="把插件界面钉在页面上：可拖动，点击页面不会消失">📌 钉住</button>
+            </div>
         </header>
 
         <div class="content" id="content">
@@ -72,6 +75,32 @@
 
                 <div class="steps-hint">
                     <small>使用步骤：1.扫描文字 → 2.测试API Key → 3.选模型填信息 → 4.点击上方按钮</small>
+                </div>
+            </div>
+
+            <div class="section">
+                <div class="section-header">
+                    <h3>按钮链接替换</h3>
+                </div>
+                <div class="form-group">
+                    <label>目标链接（每行一个URL，多个则按顺序循环分配）</label>
+                    <textarea id="buttonLinks" class="form-textarea" placeholder="https://example.com/&#10;https://example2.com/"></textarea>
+                    <small class="form-hint">替换页面主体内所有按钮/CTA的链接，不影响菜单和页尾</small>
+                </div>
+                <div class="action-buttons">
+                    <button id="replaceLinksBtn" class="btn btn-primary btn-large">替换页面按钮链接</button>
+                </div>
+            </div>
+
+            <div class="section">
+                <div class="section-header">
+                    <h3>图片替换</h3>
+                </div>
+                <div class="form-group">
+                    <small class="form-hint">图片替换（Unsplash 图库 / AI 生成）需要边看页面边操作，请在钉住面板中使用——替换过程较长，钉住面板不会因点击页面而关闭。</small>
+                </div>
+                <div class="action-buttons">
+                    <button id="pinForImagesBtn" class="btn btn-secondary btn-large">📌 打开钉住面板使用图片替换</button>
                 </div>
             </div>
 

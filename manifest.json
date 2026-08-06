@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "WordPress智能文字替换工具",
-  "version": "2.1.0",
+  "version": "2.6.0",
   "description": "支持WordPress古腾堡(Gutenberg)与Elementor编辑器，使用Claude AI智能生成和替换文字内容，提高内容创作效率",
   "minimum_chrome_version": "111",
   "permissions": [
@@ -9,7 +9,10 @@
     "storage"
   ],
   "host_permissions": [
-    "https://api.anthropic.com/*"
+    "https://api.anthropic.com/*",
+    "https://api.unsplash.com/*",
+    "https://images.unsplash.com/*",
+    "https://api.openai.com/*"
   ],
   "content_scripts": [
     {
