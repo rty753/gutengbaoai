@@ -1153,6 +1153,74 @@ ${parts.map((part, i) => {
         return { success: true };
     }
 
+    // ========== WordPress 菜单 REST 操作 ==========
+    // 页脚各列本质是"导航菜单挂件"引用的 WP 菜单，改菜单本体全站一次性生效
+
+    async getWpRestNonce() {
+        if (this.wpRestNonce) return this.wpRestNonce;
+        const url = new URL('admin-ajax.php', window.location.href);
+        url.searchParams.set('action', 'rest-nonce');
+        const resp = await fetch(url.href, { credentials: 'same-origin' });
+        const text = (await resp.text()).trim();
+        if (!resp.ok || !text || text === '0' || text.length > 30) {
+            throw new Error('获取 REST 凭证失败，请确认已登录 WordPress 后台');
+        }
+        this.wpRestNonce = text;
+        return text;
+    }
+
+    async wpRest(path, options = {}) {
+        const nonce = await this.getWpRestNonce();
+        const url = new URL('/wp-json' + path, window.location.origin);
+        const headers = { 'X-WP-Nonce': nonce };
+        if (options.body) headers['Content-Type'] = 'application/json';
+
+        const resp = await fetch(url.href, {
+            method: options.method || 'GET',
+            credentials: 'same-origin',
+            headers: headers,
+            body: options.body ? JSON.stringify(options.body) : undefined
+        });
+
+        const json = await resp.json().catch(() => null);
+        if (!resp.ok) {
+            const msg = (json && json.message) || `REST 请求失败 (${resp.status})`;
+            throw new Error(msg);
+        }
+        return json;
+    }
+
+    async listWpMenus() {
+        return this.wpRest('/wp/v2/menus?per_page=100');
+    }
+
+    async listWpMenuItems(menuId) {
+        return this.wpRest(`/wp/v2/menu-items?menus=${menuId}&per_page=100`);
+    }
+
+    // 整体替换某菜单的全部菜单项：先清空再按序创建（自定义链接类型最稳）
+    async replaceWpMenuItems(menuId, items) {
+        const existing = await this.listWpMenuItems(menuId);
+        for (const item of existing) {
+            await this.wpRest(`/wp/v2/menu-items/${item.id}?force=true`, { method: 'DELETE' });
+        }
+        for (let i = 0; i < items.length; i++) {
+            await this.wpRest('/wp/v2/menu-items', {
+                method: 'POST',
+                body: {
+                    title: items[i].title,
+                    url: items[i].url,
+                    type: 'custom',
+                    status: 'publish',
+                    menus: menuId,
+                    parent: 0,
+                    menu_order: i + 1
+                }
+            });
+        }
+        return items.length;
+    }
+
     // 替换页面主体内所有按钮链接（编辑器文档不含菜单/页尾，天然排除）
     // 多个链接按页面顺序循环分配
     async replaceButtonLinks(urls) {
@@ -1517,6 +1585,31 @@ class FloatingPanel {
                 </div>
                 <div class="gtr-img-list" id="gtr-img-list" style="display: none;"></div>
 
+                <label class="gtr-label">页脚菜单替换（改 WP 菜单本体，全站生效）</label>
+                <div class="gtr-row">
+                    <button id="gtr-menu-load" class="gtr-btn gtr-btn-primary">读取菜单</button>
+                    <button id="gtr-menu-preview" class="gtr-btn">AI生成方案</button>
+                    <button id="gtr-menu-apply" class="gtr-btn gtr-btn-menu">应用替换</button>
+                </div>
+                <div id="gtr-menu-list" style="display: none;"></div>
+                <div id="gtr-menu-inputs" style="display: none;">
+                    <label class="gtr-label">联系页面 URL</label>
+                    <input type="text" id="gtr-menu-contact" class="gtr-input" placeholder="/contact-us/">
+                    <label class="gtr-label">博客页面 URL</label>
+                    <input type="text" id="gtr-menu-blog" class="gtr-input" placeholder="/blog/">
+                    <label class="gtr-label">隐私政策 URL</label>
+                    <input type="text" id="gtr-menu-privacy" class="gtr-input" placeholder="/privacy-policy/">
+                    <label class="gtr-label">Telegram 链接</label>
+                    <input type="text" id="gtr-menu-tg" class="gtr-input" placeholder="https://t.me/yourservice">
+                    <label class="gtr-label">WhatsApp 链接</label>
+                    <input type="text" id="gtr-menu-ws" class="gtr-input" placeholder="https://wa.me/85244065962">
+                    <label class="gtr-label">电话</label>
+                    <input type="text" id="gtr-menu-phone" class="gtr-input" placeholder="85244065962">
+                    <label class="gtr-label">Facebook 主页</label>
+                    <input type="text" id="gtr-menu-fb" class="gtr-input" placeholder="https://www.facebook.com/yourpage">
+                </div>
+                <div id="gtr-menu-plan" class="gtr-list" style="display: none;"></div>
+
                 <div class="gtr-list-header">
                     <span>发现的文字内容</span>
                     <button id="gtr-refresh" class="gtr-btn gtr-btn-small">刷新列表</button>
@@ -1605,6 +1698,25 @@ class FloatingPanel {
             chrome.storage.local.set({ wmPos: this.$('gtr-wm-pos').value });
         });
 
+        this.$('gtr-menu-load').addEventListener('click', () => this.menuLoad());
+        this.$('gtr-menu-preview').addEventListener('click', () => this.menuPreviewPlan());
+        this.$('gtr-menu-apply').addEventListener('click', () => this.menuApply());
+
+        const menuFields = {
+            'gtr-menu-contact': 'menuContactUrl',
+            'gtr-menu-blog': 'menuBlogUrl',
+            'gtr-menu-privacy': 'menuPrivacyUrl',
+            'gtr-menu-tg': 'menuTgUrl',
+            'gtr-menu-ws': 'menuWsUrl',
+            'gtr-menu-phone': 'menuPhone',
+            'gtr-menu-fb': 'menuFbUrl'
+        };
+        Object.entries(menuFields).forEach(([id, key]) => {
+            this.$(id).addEventListener('input', () => {
+                chrome.storage.local.set({ [key]: this.$(id).value });
+            });
+        });
+
         this.$('gtr-model').addEventListener('change', () => {
             const model = this.$('gtr-model').value;
             if (model) chrome.storage.local.set({ claudeModel: model });
@@ -1665,8 +1777,17 @@ class FloatingPanel {
                 'unsplashKey', 'imageQuery',
                 'imgSource', 'openaiKey', 'openaiModels', 'openaiImageModel',
                 'aiQuality', 'aiStyle', 'aiWithText',
-                'wmEnabled', 'wmText', 'wmPos'
+                'wmEnabled', 'wmText', 'wmPos',
+                'menuContactUrl', 'menuBlogUrl', 'menuPrivacyUrl', 'menuTgUrl', 'menuWsUrl', 'menuPhone', 'menuFbUrl'
             ]);
+
+            if (data.menuContactUrl) this.$('gtr-menu-contact').value = data.menuContactUrl;
+            if (data.menuBlogUrl) this.$('gtr-menu-blog').value = data.menuBlogUrl;
+            if (data.menuPrivacyUrl) this.$('gtr-menu-privacy').value = data.menuPrivacyUrl;
+            if (data.menuTgUrl) this.$('gtr-menu-tg').value = data.menuTgUrl;
+            if (data.menuWsUrl) this.$('gtr-menu-ws').value = data.menuWsUrl;
+            if (data.menuPhone) this.$('gtr-menu-phone').value = data.menuPhone;
+            if (data.menuFbUrl) this.$('gtr-menu-fb').value = data.menuFbUrl;
 
             if (data.buttonLinks) this.$('gtr-links').value = data.buttonLinks;
             if (data.unsplashKey) this.$('gtr-unsplash-key').value = data.unsplashKey;
@@ -2288,6 +2409,497 @@ class FloatingPanel {
             btn.disabled = false;
             btn.textContent = originalText;
         }
+    }
+
+    // ========== 页脚菜单替换 ==========
+
+    SCHEME_NAMES = {
+        skip: '不处理',
+        col1: '第一列·站内导航',
+        col2: '第二列·权威外链',
+        col3: '第三列·联系方式',
+        main_rename: '主菜单·保留链接换名',
+        main_intent: '主菜单·意图架构'
+    };
+
+    async menuLoad() {
+        const btn = this.$('gtr-menu-load');
+        btn.disabled = true;
+        this.showResult('正在读取站点菜单...', true);
+        try {
+            const menus = await this.replacer.listWpMenus();
+            if (!menus || menus.length === 0) {
+                this.showResult('站点没有任何菜单');
+                return;
+            }
+            // 附带各菜单项数
+            this.wpMenus = [];
+            for (const m of menus) {
+                let items = [];
+                try {
+                    items = (await this.replacer.listWpMenuItems(m.id)).map(it => ({
+                        title: (it.title && it.title.rendered) || '',
+                        url: it.url || ''
+                    }));
+                } catch (e) { /* 单个菜单读取失败不阻断 */ }
+                this.wpMenus.push({ id: m.id, name: m.name, count: items.length, items: items });
+            }
+            this.renderMenuList();
+            this.$('gtr-menu-inputs').style.display = 'block';
+            this.showResult(`读取到 ${this.wpMenus.length} 个菜单，请为需要替换的菜单选择方案`);
+        } catch (e) {
+            this.showResult(`读取菜单失败：${e.message}`);
+        } finally {
+            btn.disabled = false;
+        }
+    }
+
+    renderMenuList() {
+        const list = this.$('gtr-menu-list');
+        list.innerHTML = '';
+
+        // 默认方案：先按菜单名语义匹配（Services→站内导航、Industries→权威外链、About→联系方式），
+        // 匹配不上的再按顺序补位，主菜单跳过
+        const guessScheme = (name) => {
+            if (/service|服务|产品|业务/i.test(name)) return 'col1';
+            if (/industr|行业|资源|resource|link/i.test(name)) return 'col2';
+            if (/about|关于|contact|联系/i.test(name)) return 'col3';
+            return null;
+        };
+        const used = new Set();
+        this.wpMenus.forEach(menu => {
+            if (/main|主菜单|primary/i.test(menu.name)) return;
+            const s = guessScheme(menu.name);
+            if (s && !used.has(s)) used.add(s);
+        });
+        const remaining = ['col1', 'col2', 'col3'].filter(s => !used.has(s));
+        let remainIndex = 0;
+
+        this.wpMenus.forEach(menu => {
+            const isMain = /main|主菜单|primary/i.test(menu.name);
+            let defaultScheme;
+            if (isMain) {
+                defaultScheme = 'skip';
+            } else {
+                defaultScheme = guessScheme(menu.name) || remaining[remainIndex++] || 'skip';
+            }
+
+            const row = document.createElement('div');
+            row.className = 'gtr-menu-row';
+
+            const label = document.createElement('span');
+            label.className = 'gtr-menu-name';
+            label.textContent = `${menu.name}（${menu.count}项）`;
+
+            const select = document.createElement('select');
+            select.className = 'gtr-input gtr-menu-scheme';
+            select.dataset.menuId = menu.id;
+            Object.entries(this.SCHEME_NAMES).forEach(([value, name]) => {
+                const opt = document.createElement('option');
+                opt.value = value;
+                opt.textContent = name;
+                select.appendChild(opt);
+            });
+            select.value = defaultScheme;
+
+            row.appendChild(label);
+            row.appendChild(select);
+            list.appendChild(row);
+        });
+
+        list.style.display = 'block';
+    }
+
+    getMenuInputs() {
+        const val = (id, fallback) => this.$(id).value.trim() || fallback;
+        const origin = window.location.origin;
+        const abs = (u) => u.startsWith('http') || u.startsWith('tel:') ? u : origin + (u.startsWith('/') ? u : '/' + u);
+        const phone = val('gtr-menu-phone', '85244065962').replace(/[^\d+]/g, '');
+        return {
+            homeUrl: origin + '/',
+            contactUrl: abs(val('gtr-menu-contact', '/contact-us/')),
+            blogUrl: abs(val('gtr-menu-blog', '/blog/')),
+            privacyUrl: abs(val('gtr-menu-privacy', '/privacy-policy/')),
+            tgUrl: val('gtr-menu-tg', 'https://t.me/yourservice'),
+            wsUrl: val('gtr-menu-ws', 'https://wa.me/85244065962'),
+            phone: phone,
+            fbUrl: val('gtr-menu-fb', 'https://www.facebook.com/yourpage')
+        };
+    }
+
+    buildMenuPlanPrompt(ctx, links) {
+        return `你是SEO网站菜单规划师。为页脚菜单生成三组菜单项。
+
+站点信息：
+- 核心关键词：${ctx.keyword}
+- 网站标题：${ctx.title}
+- 网站描述：${ctx.desc}
+
+【col1 站内导航】固定4项，标题自然融入核心关键词，不要生硬堆砌：
+1. 核心关键词+首页类标题 → ${links.homeUrl}
+2. 联系客服类标题 → ${links.contactUrl}
+3. 核心关键词+核心业务词标题（按行业习惯，如"出租/搭建/解决方案"） → ${links.tgUrl}
+4. 核心关键词+博客/教程类标题 → ${links.blogUrl}
+
+【col2 权威外链】4项：与核心关键词行业强相关的真实权威网站。
+- 只能用你百分之百确定真实存在的知名网站：维基百科相关词条、行业巨头官网、知名平台官网
+- 宁可只填该网站的域名首页，也绝对不要编造不确定的深层路径
+- 标题用中文，体现与行业的关联
+
+【col3 联系方式】固定5项：
+1. "联系TG客服" → ${links.tgUrl}
+2. "WhatsApp咨询" → ${links.wsUrl}
+3. "电话 +${links.phone}" → tel:+${links.phone}
+4. "Facebook主页" → ${links.fbUrl}
+5. "隐私政策" → ${links.privacyUrl}（正规站点必备，放联系/关于列符合惯例）
+
+【列标题】为三列各起一个简短标题（2-6字，可含关键词核心词）：
+- col1_title：站内导航类（如"产品服务"）
+- col2_title：行业资源类（如"行业伙伴"）
+- col3_title：联系类（如"联系我们"）
+
+【品牌宣传】替换页脚"FOLLOW US"区块：
+- brand_title：超短口号，6-12字，朗朗上口易记，风格类似"做支付 用塔塔"，必须包含品牌名或核心关键词
+- brand_slogan：一句28字以内的补充宣传语，强调核心卖点
+
+只输出严格的JSON，不要任何解释或markdown标记：
+{"col1":[{"title":"","url":""}],"col2":[{"title":"","url":""}],"col3":[{"title":"","url":""}],"col1_title":"","col2_title":"","col3_title":"","brand_title":"","brand_slogan":""}`;
+    }
+
+    // 意图架构方案的可用 URL 池：站点已存在的地址（原菜单各页 + 首页/博客/联系），从根上杜绝 404
+    getIntentAllowedUrls(menu) {
+        const links = this.getMenuInputs();
+        const list = [
+            { url: links.homeUrl, hint: '首页' },
+            { url: links.blogUrl, hint: '博客' },
+            { url: links.contactUrl, hint: '联系页' }
+        ];
+        (menu.items || []).forEach(it => {
+            if (it.url && !list.some(x => x.url === it.url)) {
+                list.push({ url: it.url, hint: `现有页面（原菜单名：${it.title}）` });
+            }
+        });
+        return list;
+    }
+
+    buildMainRenamePrompt(ctx, menu) {
+        return `你是SEO站点架构师。主菜单保留原有URL不变，只重写菜单名称。
+
+站点信息：
+- 核心关键词：${ctx.keyword}
+- 网站标题：${ctx.title}
+- 网站描述：${ctx.desc}
+
+当前主菜单（共${menu.items.length}项，URL的slug可提示该页面定位）：
+${menu.items.map((it, i) => `${i + 1}. ${it.title} → ${it.url}`).join('\n')}
+
+命名规则（重要）：
+1. 每项代表一个**不同的子意图/业务角度**（如 出租、搭建、费率、通道、教程、联系），参考该项URL的slug判断页面定位
+2. **严禁同义变体堆砌**：不能出现多个与核心关键词同义的名称并列（这会被谷歌判为关键词堆砌）
+3. 核心关键词最多完整出现在2个菜单项中，其余用业务词自然表达
+4. 名称为中文，2-8个字
+5. 数量必须正好${menu.items.length}项，顺序与原菜单一一对应
+
+只输出严格JSON，不要解释：
+{"items":[{"title":"新名称","url":"对应原URL"}]}`;
+    }
+
+    buildMainIntentPrompt(ctx, menu, links) {
+        const allowed = this.getIntentAllowedUrls(menu);
+        return `你是SEO站点架构师。为主菜单设计"意图架构"方案：5-7个菜单项，每项代表一个独立的搜索子意图。
+
+站点信息：
+- 核心关键词：${ctx.keyword}
+- 网站标题：${ctx.title}
+- 网站描述：${ctx.desc}
+
+子意图拆分参考（按行业实际选择）：出租/租用、搭建/定制开发、费率/价格、支付通道/地区、教程/博客、联系/演示。
+**严禁同义变体**：不能出现多个与核心关键词同义的菜单项并列，核心关键词最多完整出现在2项中。
+
+可用URL列表（每项的url**只能从下面选择**，禁止编造；按语义最匹配的原则分配，尽量分散使用不同URL）：
+${allowed.map(a => `- ${a.url} （${a.hint}）`).join('\n')}
+
+只输出严格JSON，不要解释：
+{"items":[{"title":"菜单名(2-8字中文)","url":"从列表选择"}]}`;
+    }
+
+    parseMenuItems(content, assignment) {
+        const start = content.indexOf('{');
+        const end = content.lastIndexOf('}');
+        if (start === -1 || end <= start) throw new Error('AI 返回中没有 JSON');
+        const data = JSON.parse(content.slice(start, end + 1));
+        let items = Array.isArray(data.items) ?
+            data.items.filter(it => it && it.title && it.url) : [];
+
+        if (assignment.scheme === 'main_rename') {
+            if (items.length !== assignment.menu.items.length) {
+                throw new Error(`「${assignment.menu.name}」生成数量不匹配（期望${assignment.menu.items.length}，实际${items.length}），请重试`);
+            }
+            // URL 强制沿用原菜单，只取 AI 的新名称，双保险防篡改
+            items = items.map((it, i) => ({ title: it.title, url: assignment.menu.items[i].url }));
+        } else {
+            const allowed = new Set(this.getIntentAllowedUrls(assignment.menu).map(a => a.url));
+            items = items.filter(it => allowed.has(it.url));
+            if (items.length < 3) {
+                throw new Error(`「${assignment.menu.name}」有效菜单项不足（AI 使用了列表外的URL），请重试`);
+            }
+        }
+        return items;
+    }
+
+    parseMenuPlan(content) {
+        const start = content.indexOf('{');
+        const end = content.lastIndexOf('}');
+        if (start === -1 || end <= start) throw new Error('AI 返回中没有 JSON');
+        const plan = JSON.parse(content.slice(start, end + 1));
+        ['col1', 'col2', 'col3'].forEach(key => {
+            if (!Array.isArray(plan[key]) || plan[key].length === 0) {
+                throw new Error(`AI 方案缺少 ${key}`);
+            }
+            plan[key] = plan[key].filter(it => it && it.title && it.url);
+        });
+        return plan;
+    }
+
+    async menuPreviewPlan() {
+        const apiKey = this.$('gtr-apikey').value.trim();
+        const claudeModel = this.$('gtr-model').value;
+        const keyword = this.$('gtr-keywords').value.split(/[,，]/)[0].trim();
+
+        if (!apiKey || !claudeModel) return this.showResult('请先在上方填写并测试 Claude API Key、选择模型');
+        if (!keyword) return this.showResult('请先填写核心关键词');
+        if (!this.wpMenus) return this.showResult('请先点击"读取菜单"');
+
+        const btn = this.$('gtr-menu-preview');
+        btn.disabled = true;
+        try {
+            const ctx = {
+                keyword: keyword,
+                title: this.$('gtr-title').value.trim(),
+                desc: this.$('gtr-desc').value.trim()
+            };
+            const links = this.getMenuInputs();
+
+            const assignments = [];
+            this.el.querySelectorAll('.gtr-menu-scheme').forEach(select => {
+                if (select.value === 'skip') return;
+                const menu = this.wpMenus.find(m => m.id === parseInt(select.dataset.menuId, 10));
+                if (menu) assignments.push({ menu: menu, scheme: select.value });
+            });
+            if (assignments.length === 0) {
+                this.showResult('没有菜单被分配方案（全部为"不处理"）');
+                return;
+            }
+
+            const plan = { perMenu: {} };
+
+            // 页脚三列方案（有菜单分配到 col1/col2/col3 时生成一次）
+            if (assignments.some(a => a.scheme.startsWith('col'))) {
+                this.showResult('AI 正在生成页脚三列方案...', true);
+                const response = await this.replacer.callAPI(apiKey, this.buildMenuPlanPrompt(ctx, links), claudeModel);
+                if (!response || !response.success) {
+                    throw new Error(response?.error || 'API 调用失败');
+                }
+                Object.assign(plan, this.parseMenuPlan(response.content));
+            }
+
+            // 主菜单方案（换名/意图架构，按菜单逐个生成）
+            for (const a of assignments) {
+                if (!a.scheme.startsWith('main_')) continue;
+                this.showResult(`AI 正在生成「${a.menu.name}」的${this.SCHEME_NAMES[a.scheme]}方案...`, true);
+                const prompt = a.scheme === 'main_rename' ?
+                    this.buildMainRenamePrompt(ctx, a.menu) :
+                    this.buildMainIntentPrompt(ctx, a.menu, links);
+                const response = await this.replacer.callAPI(apiKey, prompt, claudeModel);
+                if (!response || !response.success) {
+                    throw new Error(response?.error || 'API 调用失败');
+                }
+                plan.perMenu[a.menu.id] = {
+                    scheme: a.scheme,
+                    menuName: a.menu.name,
+                    items: this.parseMenuItems(response.content, a)
+                };
+            }
+
+            this.menuPlan = plan;
+            this.renderMenuPlan();
+            this.showResult('方案已生成，请检查预览无误后点"应用替换"');
+        } catch (e) {
+            this.showResult(`生成方案失败：${e.message}`);
+        } finally {
+            btn.disabled = false;
+        }
+    }
+
+    renderMenuPlan() {
+        const box = this.$('gtr-menu-plan');
+        box.innerHTML = '';
+        const appendItems = (headText, items) => {
+            const head = document.createElement('div');
+            head.className = 'gtr-menu-plan-head';
+            head.textContent = headText;
+            box.appendChild(head);
+            items.forEach(item => {
+                const row = document.createElement('div');
+                row.className = 'gtr-item';
+                const text = document.createElement('span');
+                text.className = 'gtr-item-text';
+                text.textContent = `${item.title} → ${item.url}`;
+                text.title = item.url;
+                row.appendChild(text);
+                box.appendChild(row);
+            });
+        };
+
+        ['col1', 'col2', 'col3'].forEach(key => {
+            if (!Array.isArray(this.menuPlan[key]) || this.menuPlan[key].length === 0) return;
+            const colTitle = this.menuPlan[key + '_title'];
+            appendItems(this.SCHEME_NAMES[key] + (colTitle ? `｜列标题：${colTitle}` : ''), this.menuPlan[key]);
+        });
+
+        Object.values(this.menuPlan.perMenu || {}).forEach(pm => {
+            appendItems(`「${pm.menuName}」·${this.SCHEME_NAMES[pm.scheme]}`, pm.items);
+        });
+
+        if (this.menuPlan.brand_title || this.menuPlan.brand_slogan) {
+            const head = document.createElement('div');
+            head.className = 'gtr-menu-plan-head';
+            head.textContent = '品牌宣传（替换 FOLLOW US 区块）';
+            box.appendChild(head);
+
+            const row = document.createElement('div');
+            row.className = 'gtr-item';
+            const text = document.createElement('span');
+            text.className = 'gtr-item-text';
+            text.textContent = `${this.menuPlan.brand_title || ''}｜${this.menuPlan.brand_slogan || ''}`;
+            row.appendChild(text);
+            box.appendChild(row);
+        }
+
+        box.style.display = 'block';
+    }
+
+    async menuApply() {
+        if (!this.wpMenus) return this.showResult('请先点击"读取菜单"');
+        if (!this.menuPlan) return this.showResult('请先点击"AI生成方案"并检查预览');
+
+        const targets = [];
+        this.el.querySelectorAll('.gtr-menu-scheme').forEach(select => {
+            if (select.value !== 'skip') {
+                const menu = this.wpMenus.find(m => m.id === parseInt(select.dataset.menuId, 10));
+                if (menu) targets.push({ menu: menu, scheme: select.value });
+            }
+        });
+        if (targets.length === 0) return this.showResult('没有菜单被分配方案（全部为"不处理"）');
+
+        // 按方案类型取对应的菜单项：col* 用全局三列方案，main_* 用该菜单专属方案
+        const resolveItems = (t) => {
+            if (t.scheme.startsWith('main_')) {
+                const pm = this.menuPlan.perMenu && this.menuPlan.perMenu[t.menu.id];
+                return pm && pm.scheme === t.scheme ? pm.items : null;
+            }
+            const items = this.menuPlan[t.scheme];
+            return Array.isArray(items) && items.length > 0 ? items : null;
+        };
+
+        for (const t of targets) {
+            if (!resolveItems(t)) {
+                return this.showResult(`「${t.menu.name}」的方案（${this.SCHEME_NAMES[t.scheme]}）尚未生成或方案已变更，请先点"AI生成方案"`);
+            }
+        }
+
+        const summary = targets.map(t => `「${t.menu.name}」→ ${this.SCHEME_NAMES[t.scheme]}（${resolveItems(t).length}项）`).join('\n');
+        const ok = window.confirm(
+            `将替换以下菜单的全部菜单项（原有项会被清空，全站立即生效）：\n\n${summary}\n\n确定应用？`
+        );
+        if (!ok) return this.showResult('已取消');
+
+        const btn = this.$('gtr-menu-apply');
+        btn.disabled = true;
+        try {
+            let done = 0;
+            for (const t of targets) {
+                this.showResult(`正在替换「${t.menu.name}」(${done + 1}/${targets.length})...`, true);
+                await this.replacer.replaceWpMenuItems(t.menu.id, resolveItems(t));
+                done++;
+            }
+
+            // 更新页脚挂件：列标题（按挂件引用的菜单精确匹配）+ FOLLOW US 品牌宣传
+            let widgetNote = '';
+            try {
+                this.showResult('正在更新列标题与品牌宣传语...', true);
+                widgetNote = await this.updateFooterWidgets(targets);
+            } catch (e) {
+                widgetNote = `；列标题/宣传语更新失败：${e.message}（可到 外观→挂件 手动改）`;
+            }
+
+            this.showResult(`已替换 ${done} 个菜单${widgetNote}，前台刷新即可看到`);
+            setTimeout(() => this.menuLoad(), 800);
+        } catch (e) {
+            this.showResult(`应用失败：${e.message}`);
+        } finally {
+            btn.disabled = false;
+        }
+    }
+
+    // 通过挂件 REST API 改列标题和 FOLLOW US 区块。
+    // 列标题：找到引用了对应菜单的"导航菜单"挂件改其 title；
+    // 品牌宣传：页脚区域的文本挂件，title 换口号、正文换宣传语
+    async updateFooterWidgets(targets) {
+        // context=edit 必不可少：默认 view 模式不返回挂件的 instance 配置
+        const widgets = await this.replacer.wpRest('/wp/v2/widgets?per_page=100&context=edit');
+        let titleCount = 0;
+        let brandDone = false;
+        let skipped = 0;
+
+        for (const t of targets) {
+            const colTitle = this.menuPlan[t.scheme + '_title'];
+            if (!colTitle) continue;
+
+            const widget = widgets.find(w =>
+                w.id_base === 'nav_menu' &&
+                w.instance && w.instance.raw &&
+                parseInt(w.instance.raw.nav_menu, 10) === t.menu.id
+            );
+            if (!widget) {
+                skipped++;
+                continue;
+            }
+
+            await this.replacer.wpRest(`/wp/v2/widgets/${widget.id}`, {
+                method: 'POST',
+                body: {
+                    id: widget.id,
+                    instance: { raw: Object.assign({}, widget.instance.raw, { title: colTitle }) }
+                }
+            });
+            titleCount++;
+        }
+
+        if (this.menuPlan.brand_title || this.menuPlan.brand_slogan) {
+            const textWidget = widgets.find(w =>
+                w.id_base === 'text' && /footer/i.test(w.sidebar || ''));
+            if (textWidget && textWidget.instance && textWidget.instance.raw) {
+                await this.replacer.wpRest(`/wp/v2/widgets/${textWidget.id}`, {
+                    method: 'POST',
+                    body: {
+                        id: textWidget.id,
+                        instance: {
+                            raw: Object.assign({}, textWidget.instance.raw, {
+                                title: this.menuPlan.brand_title || textWidget.instance.raw.title,
+                                text: this.menuPlan.brand_slogan || textWidget.instance.raw.text
+                            })
+                        }
+                    }
+                });
+                brandDone = true;
+            }
+        }
+
+        let note = `，已更新 ${titleCount} 个列标题`;
+        if (brandDone) note += '和品牌宣传语';
+        if (skipped > 0) note += `（${skipped} 个列标题未找到对应挂件，可手动改）`;
+        return note;
     }
 
     // sticky: 进度类消息不自动消失，直到被下一条消息覆盖
